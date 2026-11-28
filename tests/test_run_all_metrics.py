@@ -2,6 +2,7 @@
 
 import argparse
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
@@ -206,3 +207,74 @@ def test_selected_metric_matches_full_run(monkeypatch, gaussian):
     for actual, original in zip(only_water, series):
         assert "total_energy_J" not in actual
         assert actual["water_mass_kg"] == pytest.approx(original["water_mass_kg"])
+
+
+def _rows_for(results, members):
+    return [[[r for r in rows if r.get("ensemble_member", 0) in members] for rows in result]
+            for result in results]
+
+
+@pytest.mark.parametrize("members", [None, [1]])
+@pytest.mark.parametrize("preload_gb", [0., 4.])
+def test_block_matches_lead_by_lead_evaluation(monkeypatch, members, preload_gb):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    # one stored chunk per member and level, as in Otter forecasts
+    stores = {"pred": pred.chunk({"ens": 1, "level": 1}), "ref": ref.chunk({"time": 1})}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    lead_times = [("12h", leads[0]), ("24h", leads[1])]
+    expected = [
+        runner._evaluate_one("pred", "ref", "2020-01-01", label, td, i + 1, 2, "joint", False)
+        for i, (label, td) in enumerate(lead_times)
+    ]
+    actual = runner._evaluate_block(
+        "pred", "ref", "2020-01-01", members, lead_times, 1, 2, "joint", False,
+        preload_gb=preload_gb,
+    )
+    labels = [0, 1] if members is None else members
+    assert any(rows for result in actual for rows in result)
+    np.testing.assert_equal(_rows_for(actual, labels), _rows_for(expected, labels))
+
+
+def test_work_items_keep_stored_member_chunks_together(monkeypatch):
+    pred, _, _ = _two_lead_datasets()
+    pred = xr.concat([pred] * 3, dim="ens").assign_coords(ens=np.arange(6))
+    stores = {"pred": pred.chunk({"ens": (2, 2, 1, 1)})}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    config = runner.EvaluationConfig(
+        dates=["2020-01-01", "2020-01-05"], output_csv=None, prediction_zarr="pred", workers=6,
+    )
+    items = runner.EvaluationPipeline(config)._work_items()
+    # three tasks per date, while a date missing from the forecast keeps one task
+    assert items == [(0, "2020-01-01", [0, 1]), (0, "2020-01-01", [2, 3]),
+                     (0, "2020-01-01", [4, 5]), (1, "2020-01-05", None)]
+
+
+def test_pipeline_rows_follow_dates_leads_and_members(tmp_path):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    pred.chunk({"ens": 1, "level": 1}).to_zarr(tmp_path / "pred.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    lead_times = [("24h", leads[1]), ("12h", leads[0])]
+    metrics = ["hydrostatic_rmse", "water_mass_kg", "water_mass_drift_pct_per_day"]
+    tables = []
+    for workers in (1, 2):
+        out = tmp_path / f"w{workers}"
+        runner.run_evaluation(
+            ["2020-01-01"], out / "summary.csv", workers=workers, verbose=False,
+            prediction_zarr=str(tmp_path / "pred.zarr"), ref_zarr=str(tmp_path / "ref.zarr"),
+            lead_times=lead_times, metrics=metrics,
+        )
+        tables.append([(out / name).read_text() for name in sorted(p.name for p in out.iterdir())])
+    expected = [
+        runner._evaluate_one(str(tmp_path / "pred.zarr"), str(tmp_path / "ref.zarr"),
+                             "2020-01-01", label, td, 1, 2, "joint", False, metrics=metrics)
+        for label, td in lead_times
+    ]
+    assert tables[0] == tables[1]
+    summary = sorted((r["lead_time_hours"], r["metric_name"], r["ensemble_member"], r["model_value"])
+                     for result in expected for r in result[0])
+    written = pd.read_csv(tmp_path / "w2" / "summary.csv")
+    assert sorted(zip(written.lead_time_hours, written.metric_name, written.ensemble_member,
+                      written.model_value)) == summary
