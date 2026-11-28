@@ -898,19 +898,21 @@ def _evaluate_one(
                                 "sp_method": step_sp_method, "ensemble_member": m,
                             })
 
-                    ref_hydro, ref_geo = None, None
-                    if selected.intersection(SERIES[3:]):
-                        ref_ld = _detect_level_dim(ds_ref_t)
-                        try:
-                            if "hydrostatic_rmse" in selected:
-                                ref_hydro = float(compute_hydrostatic_imbalance(ds_ref_t, area, level_dim=ref_ld))
-                        except (ValueError, KeyError, AttributeError):
-                            pass
-                        try:
-                            if "geostrophic_rmse" in selected:
-                                ref_geo = float(compute_geostrophic_imbalance(ds_ref_t, area, level_dim=ref_ld))
-                        except (ValueError, KeyError, AttributeError):
-                            pass
+                    # the reference values are the same for every member
+                    if m == ens_members[0]:
+                        ref_hydro, ref_geo = None, None
+                        if selected.intersection(SERIES[3:]):
+                            ref_ld = _detect_level_dim(ds_ref_t)
+                            try:
+                                if "hydrostatic_rmse" in selected:
+                                    ref_hydro = float(compute_hydrostatic_imbalance(ds_ref_t, area, level_dim=ref_ld))
+                            except (ValueError, KeyError, AttributeError):
+                                pass
+                            try:
+                                if "geostrophic_rmse" in selected:
+                                    ref_geo = float(compute_geostrophic_imbalance(ds_ref_t, area, level_dim=ref_ld))
+                            except (ValueError, KeyError, AttributeError):
+                                pass
 
                     at_lead = df_m.loc[df_m[pred_td_dim] == lead_td]
                     for name, reference in zip(SERIES[3:], (ref_hydro, ref_geo)):
