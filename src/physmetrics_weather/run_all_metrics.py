@@ -129,7 +129,8 @@ class EvaluationConfig:
         mode: Evaluation mode ('joint', 'ref', 'model').
         workers: Parallel worker process count.
         verbose: Enable detailed progress logging.
-        prediction_zarr: URL/Path to prediction dataset.
+        prediction_zarr: URL/Path to prediction dataset, or a list of stores that hold
+            different initialisation dates with the same variables and coordinates.
         ref_zarr: URL/Path to reference dataset.
         model_name: Name identifier for evaluated model.
         lead_times: List of (label, timedelta) lead times.
@@ -145,7 +146,7 @@ class EvaluationConfig:
     mode: str = "joint"
     workers: int = DEFAULT_WORKERS
     verbose: bool = True
-    prediction_zarr: str = DEFAULT_MODEL_ZARR
+    prediction_zarr: Union[str, List[str]] = DEFAULT_MODEL_ZARR
     ref_zarr: str = REF_ZARR
     model_name: str = "model"
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None
@@ -158,6 +159,12 @@ class EvaluationConfig:
     preload_gb: float = DEFAULT_PRELOAD_GB
 
     def __post_init__(self) -> None:
+        if isinstance(self.prediction_zarr, (list, tuple)):
+            stores = [str(store) for store in self.prediction_zarr]
+            if not stores:
+                raise ValueError("Give at least one prediction store")
+            # a list of one store runs exactly as that store alone
+            self.prediction_zarr = stores[0] if len(stores) == 1 else stores
         if self.metrics is not None:
             if not self.metrics or set(self.metrics) - METRICS:
                 raise ValueError(f"Choose one or more metrics from {sorted(METRICS)}")
@@ -1237,6 +1244,25 @@ def _load_coords(ds: xr.Dataset) -> xr.Dataset:
                              if coord.chunks})
 
 
+def _layout_difference(first: xr.Dataset, other: xr.Dataset) -> Optional[str]:
+    """Name what differs between two prediction stores apart from their dates, if anything."""
+    pair = (first, other)
+    variables = [{name: var.dims for name, var in ds.data_vars.items()} for ds in pair]
+    if variables[0] != variables[1]:
+        return "variables or their dimensions"
+    sizes = [{dim: size for dim, size in ds.sizes.items() if dim != "time"} for ds in pair]
+    if sizes[0] != sizes[1]:
+        return "dimension sizes"
+    for name in sorted(set(first.indexes) | set(other.indexes)):
+        if name == "time":
+            continue
+        if name not in first.indexes or name not in other.indexes or not (
+            first.get_index(name).equals(other.get_index(name))
+        ):
+            return f"coordinate {name}"
+    return None
+
+
 def _evaluate_block(
     model_zarr_path: str,
     ref_zarr_path: str,
@@ -1336,26 +1362,82 @@ class EvaluationPipeline:
     def __init__(self, config: EvaluationConfig) -> None:
         """Initialize pipeline with evaluation configuration."""
         self.config = config
+        self._opened: Dict[str, xr.Dataset] = {}
 
-    def _work_items(self) -> List[Tuple[int, str, Optional[List[int]]]]:
-        """Split each date into blocks of ensemble members, enough to keep all workers busy."""
+    def _prediction(self, store: str) -> xr.Dataset:
+        """Open a prediction store once while tasks are planned, with its dates along time."""
+        if store not in self._opened:
+            ds = open_zarr_anonymous(store)
+            if "init_time" in ds.dims:
+                ds = ds.rename({"init_time": "time"})
+            self._opened[store] = ds
+        return self._opened[store]
+
+    def _date_stores(self) -> Dict[str, str]:
+        """Find the prediction store that holds each date.
+
+        Several stores must have the same variables, dimensions and coordinates apart from
+        time, and no date may be in two of them. A date that no store holds goes to the first
+        store, whose task then reports the date as missing, as with a single store.
+        """
+        stores = self.config.prediction_zarr
+        if isinstance(stores, str) or self.config.mode not in ("joint", "prediction", "model"):
+            first = stores if isinstance(stores, str) else stores[0]
+            return dict.fromkeys(self.config.dates, first)
+        owner: Dict[np.datetime64, str] = {}
+        for store in stores:
+            ds = self._prediction(store)
+            if "time" not in ds.dims:
+                raise ValueError(f"Prediction store {store} has no time dimension")
+            difference = _layout_difference(self._prediction(stores[0]), ds)
+            if difference:
+                raise ValueError(
+                    f"Prediction stores {stores[0]} and {store} differ in {difference}"
+                )
+            for time in ds.get_index("time").values.astype("datetime64[ns]"):
+                if time in owner:
+                    raise ValueError(
+                        f"Date {np.datetime_as_string(time, unit='s')} is in both prediction "
+                        f"stores {owner[time]} and {store}"
+                    )
+                owner[time] = store
+        return {
+            date_str: owner.get(np.datetime64(date_str, "ns"), stores[0])
+            for date_str in self.config.dates
+        }
+
+    def _work_items(
+        self, stores: Optional[Dict[str, str]] = None
+    ) -> List[Tuple[int, str, Optional[List[int]]]]:
+        """Split each date into blocks of ensemble members, enough to keep all workers busy.
+
+        Args:
+            stores: The prediction store of each date (default: from _date_stores).
+        """
+        if stores is None:
+            stores = self._date_stores()
         starts, times = np.array([], dtype=int), set()
         if self.config.mode in ("joint", "prediction", "model"):
             try:
-                ds = open_zarr_anonymous(self.config.prediction_zarr)
-                if "init_time" in ds.dims:
-                    ds = ds.rename({"init_time": "time"})
-                ens_dim = _detect_ensemble_dim(ds)
-                if ens_dim:
-                    # a block starts only where every variable starts a stored chunk
-                    n = ds.sizes[ens_dim]
-                    cuts = np.ones(n, dtype=bool)
-                    for var in ds.data_vars.values():
-                        if ens_dim in var.dims:
-                            cuts &= np.diff(_chunk_ids(var.data, var.get_axis_num(ens_dim)),
-                                            prepend=-1) > 0
+                cuts = None
+                for store in dict.fromkeys(stores.values()):
+                    ds = self._prediction(store)
+                    ens_dim = _detect_ensemble_dim(ds)
+                    if ens_dim:
+                        # a block starts only where every variable of every store starts
+                        # a stored chunk
+                        if cuts is None:
+                            cuts = np.ones(ds.sizes[ens_dim], dtype=bool)
+                        for var in ds.data_vars.values():
+                            if ens_dim in var.dims:
+                                cuts &= np.diff(
+                                    _chunk_ids(var.data, var.get_axis_num(ens_dim)), prepend=-1
+                                ) > 0
+                    if "time" in ds.dims:
+                        times.update(ds["time"].values)
+                if cuts is not None:
+                    n = len(cuts)
                     starts = np.maximum.accumulate(np.where(cuts, np.arange(n), 0))
-                times = set(ds["time"].values) if "time" in ds.dims else set()
             except Exception as exc:  # the tasks then report unreadable stores as before
                 if self.config.verbose:
                     print(f"  One task per date: {exc}")
@@ -1377,16 +1459,21 @@ class EvaluationPipeline:
         """Execute the physics evaluation pipeline across all requested dates and lead times."""
         lead_times = self.config.lead_times
         n_combos = len(self.config.dates) * len(lead_times)
-        work_items = self._work_items()
+        stores = self._date_stores()
+        work_items = self._work_items(stores)
+        self._opened.clear()  # each task opens its own store again
         tasks = max(min(self.config.workers, len(work_items)), 1)
         threads = -(-self.config.workers // max(len(work_items), 1))
         # --preload-gb bounds the whole run, so split it over the tasks running at once
 
         if self.config.verbose:
+            prediction = self.config.prediction_zarr
+            if not isinstance(prediction, str):
+                prediction = f"{len(prediction)} stores, the first {prediction[0]}"
             print("\n" + "=" * 70)
             print("  PHYSICS EVALUATION — WeatherBench 2 Zarr Streaming")
             print("=" * 70)
-            print(f"  Prediction : {self.config.prediction_zarr}")
+            print(f"  Prediction : {prediction}")
             print(f"  Reference  : {self.config.ref_zarr}")
             print(f"  Dates      : {len(self.config.dates)}")
             print(f"  Lead times : {[label for label, _ in lead_times]}")
@@ -1410,7 +1497,7 @@ class EvaluationPipeline:
             for idx, (d, date_str, members) in enumerate(work_items):
                 fut = pool.submit(
                     _evaluate_block,
-                    self.config.prediction_zarr,
+                    stores[date_str],
                     self.config.ref_zarr,
                     date_str,
                     members,
@@ -1564,7 +1651,7 @@ def run_evaluation(
     mode: str = "joint",
     workers: int = DEFAULT_WORKERS,
     verbose: bool = True,
-    prediction_zarr: str = DEFAULT_MODEL_ZARR,
+    prediction_zarr: Union[str, List[str]] = DEFAULT_MODEL_ZARR,
     ref_zarr: str = REF_ZARR,
     model_name: str = "model",
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None,
@@ -1583,7 +1670,8 @@ def run_evaluation(
         mode: Evaluation mode ('joint', 'ref', 'model').
         workers: Parallel worker process count.
         verbose: Enable detailed progress logging.
-        prediction_zarr: URL/Path to prediction dataset.
+        prediction_zarr: URL/Path to prediction dataset, or a list of stores that hold
+            different initialisation dates with the same variables and coordinates.
         ref_zarr: URL/Path to reference dataset.
         model_name: Name identifier for evaluated model.
         lead_times: Optional list of (label, timedelta) lead times.
@@ -1658,8 +1746,9 @@ def main() -> None:
     parser.add_argument(
         "--prediction-zarr",
         type=str,
+        nargs="+",
         default=DEFAULT_MODEL_ZARR,
-        help="Path/URL to prediction Zarr.",
+        help="Path/URL to prediction Zarr, or several stores that hold different dates.",
     )
     parser.add_argument(
         "--ref-zarr", type=str, default=REF_ZARR, help="Path/URL to reference Zarr."

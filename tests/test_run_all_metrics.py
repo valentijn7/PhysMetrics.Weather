@@ -278,3 +278,71 @@ def test_pipeline_rows_follow_dates_leads_and_members(tmp_path):
     written = pd.read_csv(tmp_path / "w2" / "summary.csv")
     assert sorted(zip(written.lead_time_hours, written.metric_name, written.ensemble_member,
                       written.model_value)) == summary
+
+
+def _two_dates():
+    """Return a forecast with two initialisation dates, and a reference for both."""
+    pred, ref, leads = _two_lead_datasets()
+    day = np.timedelta64(1, "D")
+    later = pred.assign_coords(time=pred.time + day)
+    later["t"] = later.t + 1.5  # different dates give different results
+    later["surface_pressure"] = later.surface_pressure + 300 * later.ens
+    pred = xr.concat([pred, later], dim="time")
+    ref = xr.concat([ref, ref.assign_coords(time=ref.time + day)], dim="time",
+                    data_vars="minimal")
+    return pred, ref, leads
+
+
+def test_dates_in_separate_stores_match_one_store(tmp_path):
+    pred, ref, leads = _two_dates()
+    chunks = {"time": 1, "ens": 1, "level": 1}
+    pred.chunk(chunks).to_zarr(tmp_path / "both.zarr", zarr_format=2)
+    for i in range(2):
+        pred.isel(time=[i]).chunk(chunks).to_zarr(tmp_path / f"date{i}.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    metrics = ["hydrostatic_rmse", "water_mass_kg", "water_mass_drift_pct_per_day"]
+    # the stores may come in any order
+    predictions = {
+        "one": str(tmp_path / "both.zarr"),
+        "split": [str(tmp_path / "date1.zarr"), str(tmp_path / "date0.zarr")],
+    }
+    tables = {}
+    for name, prediction in predictions.items():
+        out = tmp_path / name
+        runner.run_evaluation(
+            ["2020-01-01", "2020-01-02"], out / "summary.csv", workers=4, verbose=False,
+            prediction_zarr=prediction, ref_zarr=str(tmp_path / "ref.zarr"),
+            lead_times=[("12h", leads[0]), ("24h", leads[1])], metrics=metrics,
+        )
+        tables[name] = {p.name: p.read_text() for p in out.iterdir()}
+    assert tables["one"] == tables["split"]
+    summary = pd.read_csv(tmp_path / "split" / "summary.csv")
+    values = summary.groupby("date").model_value.apply(tuple)
+    assert len(values) == 2 and values.iloc[0] != values.iloc[1]
+
+
+def test_prediction_stores_may_differ_only_in_dates(monkeypatch):
+    pred, _, _ = _two_lead_datasets()
+    later = pred.assign_coords(time=pred.time + np.timedelta64(1, "D"))
+    stores = {
+        "first": pred, "second": later, "again": pred,
+        "levels": later.assign_coords(level=[500, 700]),
+    }
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    dates = ["2020-01-02", "2020-01-01", "2020-01-09"]
+
+    def date_stores(prediction):
+        config = runner.EvaluationConfig(dates=dates, output_csv=None,
+                                         prediction_zarr=prediction)
+        return runner.EvaluationPipeline(config)._date_stores()
+
+    # a date that no store holds goes to the first store, which reports it as missing
+    assert date_stores(["second", "first"]) == {
+        "2020-01-02": "second", "2020-01-01": "first", "2020-01-09": "second",
+    }
+    with pytest.raises(ValueError, match="in both"):
+        date_stores(["first", "second", "again"])
+    with pytest.raises(ValueError, match="coordinate level"):
+        date_stores(["first", "levels"])
+    # one store is passed on as before, without being opened to plan the tasks
+    assert date_stores(["absent"]) == dict.fromkeys(dates, "absent")

@@ -153,7 +153,7 @@ Required variable names (or standard aliases):
 | `--dates` | — | Specific ISO dates, e.g. `2020-01-01 2020-01-02` |
 | `--month` | — | Specific month, e.g. `2020-01` |
 | `--model` | `model` | Model name identifier |
-| `--prediction-zarr` | WB2 path | Zarr store URL or local path for model predictions |
+| `--prediction-zarr` | WB2 path | Zarr store URL or local path for model predictions; several stores may each hold different dates |
 | `--ref-zarr` | ERA5 WB2 path | Zarr store URL or local path for reference dataset |
 | `--lead-times` | `12h,5d,10d` | Comma-separated forecast lead times |
 | `--workers` | `4` | Parallel worker process count |
