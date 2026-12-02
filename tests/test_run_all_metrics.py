@@ -1,7 +1,12 @@
 """Unit tests for run_all_metrics.py CLI runner and helper functions."""
 
 import argparse
+import sys
+
+import dask
+import dask.array
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
@@ -206,3 +211,400 @@ def test_selected_metric_matches_full_run(monkeypatch, gaussian):
     for actual, original in zip(only_water, series):
         assert "total_energy_J" not in actual
         assert actual["water_mass_kg"] == pytest.approx(original["water_mass_kg"])
+
+
+def _two_dates():
+    """Return a forecast with two initialisation dates, and a reference for both."""
+    pred, ref, leads = _two_lead_datasets()
+    day = np.timedelta64(1, "D")
+    later = pred.assign_coords(time=pred.time + day)
+    later["t"] = later.t + 1.5  # different dates give different results
+    later["surface_pressure"] = later.surface_pressure + 300 * later.ens
+    pred = xr.concat([pred, later], dim="time")
+    ref = xr.concat([ref, ref.assign_coords(time=ref.time + day)], dim="time",
+                    data_vars="minimal")
+    return pred, ref, leads
+
+
+def test_dates_in_separate_stores_match_one_store(tmp_path):
+    pred, ref, leads = _two_dates()
+    chunks = {"time": 1, "ens": 1, "level": 1}
+    pred.chunk(chunks).to_zarr(tmp_path / "both.zarr", zarr_format=2)
+    for i in range(2):
+        pred.isel(time=[i]).chunk(chunks).to_zarr(tmp_path / f"date{i}.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    metrics = ["hydrostatic_rmse", "water_mass_kg", "water_mass_drift_pct_per_day"]
+    # the stores may come in any order
+    predictions = {
+        "one": str(tmp_path / "both.zarr"),
+        "split": [str(tmp_path / "date1.zarr"), str(tmp_path / "date0.zarr")],
+    }
+    tables = {}
+    for name, prediction in predictions.items():
+        out = tmp_path / name
+        runner.run_evaluation(
+            ["2020-01-01", "2020-01-02"], out / "summary.csv", workers=4, verbose=False,
+            prediction_zarr=prediction, ref_zarr=str(tmp_path / "ref.zarr"),
+            lead_times=[("12h", leads[0]), ("24h", leads[1])], metrics=metrics,
+        )
+        tables[name] = {p.name: p.read_text() for p in out.iterdir()}
+    assert tables["one"] == tables["split"]
+    summary = pd.read_csv(tmp_path / "split" / "summary.csv")
+    values = summary.groupby("date").model_value.apply(tuple)
+    assert len(values) == 2 and values.iloc[0] != values.iloc[1]
+
+
+def test_prediction_stores_may_differ_only_in_dates(monkeypatch):
+    pred, _, _ = _two_lead_datasets()
+    later = pred.assign_coords(time=pred.time + np.timedelta64(1, "D"))
+    stores = {
+        "first": pred, "second": later, "again": pred,
+        "levels": later.assign_coords(level=[500, 700]),
+        "members": later.isel(ens=[0]),
+        "renamed": later.rename(ens="member"),
+        "deterministic": later.isel(ens=0, drop=True),
+    }
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    dates = ["2020-01-02", "2020-01-01", "2020-01-09"]
+
+    def date_stores(prediction):
+        config = runner.EvaluationConfig(dates=dates, output_csv=None,
+                                         prediction_zarr=prediction)
+        return runner.EvaluationPipeline(config)._date_stores()
+
+    # a date that no store holds goes to the first store, which reports it as missing
+    assert date_stores(["second", "first"]) == {
+        "2020-01-02": "second", "2020-01-01": "first", "2020-01-09": "second",
+    }
+    with pytest.raises(ValueError, match="in both"):
+        date_stores(["first", "second", "again"])
+    with pytest.raises(ValueError, match="coordinate level"):
+        date_stores(["first", "levels"])
+    with pytest.raises(ValueError, match=r"size of dimension ens \(2 and 1\)"):
+        date_stores(["first", "members"])
+    for other in ("renamed", "deterministic"):
+        with pytest.raises(ValueError, match="variables or their dimensions"):
+            date_stores(["first", other])
+    # one store is passed on as before, without being opened to plan the tasks
+    assert date_stores(["absent"]) == dict.fromkeys(dates, "absent")
+    assert date_stores("absent") == dict.fromkeys(dates, "absent")
+
+
+def test_config_takes_one_store_or_a_list():
+    one = runner.EvaluationConfig(dates=[], output_csv=None, prediction_zarr="a.zarr")
+    assert one.prediction_zarr == "a.zarr"
+    # a list of one store runs exactly as that store alone
+    single = runner.EvaluationConfig(dates=[], output_csv=None, prediction_zarr=["a.zarr"])
+    assert single.prediction_zarr == "a.zarr"
+    several = runner.EvaluationConfig(dates=[], output_csv=None, prediction_zarr=("a", "b"))
+    assert several.prediction_zarr == ["a", "b"]
+    with pytest.raises(ValueError, match="at least one"):
+        runner.EvaluationConfig(dates=[], output_csv=None, prediction_zarr=[])
+
+
+def _config_of_cli_run(monkeypatch, tmp_path, *arguments):
+    """Run the physmetrics-run entry point without evaluating; return its configuration."""
+    seen = []
+    monkeypatch.setattr(runner.EvaluationPipeline, "run",
+                        lambda self: seen.append(self.config) or pd.DataFrame())
+    monkeypatch.setattr(sys, "argv", ["physmetrics-run", "--dates", "2020-01-01",
+                                      "--output-dir", str(tmp_path), *arguments])
+    runner.main()
+    return seen[0]
+
+
+def test_cli_keeps_a_single_prediction_store_a_string(monkeypatch, tmp_path):
+    # the call syntax that exists before several stores were accepted
+    config = _config_of_cli_run(monkeypatch, tmp_path, "--prediction-zarr", "one.zarr")
+    assert config.prediction_zarr == "one.zarr"
+    default = _config_of_cli_run(monkeypatch, tmp_path)
+    assert default.prediction_zarr == runner.DEFAULT_MODEL_ZARR
+    several = _config_of_cli_run(monkeypatch, tmp_path, "--prediction-zarr", "a.zarr", "b.zarr",
+                                 "--ref-zarr", "ref.zarr")
+    assert several.prediction_zarr == ["a.zarr", "b.zarr"]
+    assert several.ref_zarr == "ref.zarr"
+
+
+def test_cli_run_matches_python_call_for_one_store(monkeypatch, tmp_path):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    chunks = {"ens": 1, "level": 1}
+    pred.chunk(chunks).to_zarr(tmp_path / "pred.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    metrics = ["hydrostatic_rmse", "water_mass_kg", "water_mass_drift_pct_per_day"]
+    monkeypatch.setattr(sys, "argv", [
+        "physmetrics-run", "--model", "m", "--prediction-zarr", str(tmp_path / "pred.zarr"),
+        "--ref-zarr", str(tmp_path / "ref.zarr"), "--dates", "2020-01-01",
+        "--lead-times", "12h,24h", "--workers", "2", "--quiet",
+        "--output-dir", str(tmp_path / "cli"), "--metrics", *metrics,
+    ])
+    runner.main()
+    runner.run_evaluation(
+        ["2020-01-01T00:00:00"], tmp_path / "api" / "physics_evaluation_m_2020.csv", workers=2,
+        verbose=False, prediction_zarr=str(tmp_path / "pred.zarr"), ref_zarr=str(tmp_path / "ref.zarr"),
+        model_name="m", lead_times=[("12h", leads[0]), ("24h", leads[1])], metrics=metrics,
+    )
+    written = {p.name: p.read_text() for p in (tmp_path / "cli").iterdir()}
+    assert written == {p.name: p.read_text() for p in (tmp_path / "api").iterdir()}
+    assert "physics_evaluation_m_2020.csv" in written
+
+
+def _rows_for(results, members):
+    return [[[r for r in rows if r.get("ensemble_member", 0) in members] for rows in result]
+            for result in results]
+
+
+@pytest.mark.parametrize("members", [None, [1]])
+@pytest.mark.parametrize("preload_gb", [0., 4.])
+def test_block_matches_lead_by_lead_evaluation(monkeypatch, members, preload_gb):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    # one stored chunk per member and level, as in Otter forecasts
+    stores = {"pred": pred.chunk({"ens": 1, "level": 1}), "ref": ref.chunk({"time": 1})}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    lead_times = [("12h", leads[0]), ("24h", leads[1])]
+    expected = [
+        runner._evaluate_one("pred", "ref", "2020-01-01", label, td, i + 1, 2, "joint", False)
+        for i, (label, td) in enumerate(lead_times)
+    ]
+    actual = runner._evaluate_block(
+        "pred", "ref", "2020-01-01", members, lead_times, 1, 2, "joint", False,
+        preload_gb=preload_gb,
+    )
+    labels = [0, 1] if members is None else members
+    assert any(rows for result in actual for rows in result)
+    np.testing.assert_equal(_rows_for(actual, labels), _rows_for(expected, labels))
+
+
+def test_work_items_keep_stored_member_chunks_together(monkeypatch):
+    pred, _, _ = _two_lead_datasets()
+    pred = xr.concat([pred] * 3, dim="ens").assign_coords(ens=np.arange(6))
+    stores = {"pred": pred.chunk({"ens": (2, 2, 1, 1)})}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    config = runner.EvaluationConfig(
+        dates=["2020-01-01", "2020-01-05"], output_csv=None, prediction_zarr="pred", workers=6,
+    )
+    items = runner.EvaluationPipeline(config)._work_items()
+    # three tasks per date, while a date missing from the forecast keeps one task
+    assert items == [(0, "2020-01-01", [0, 1]), (0, "2020-01-01", [2, 3]),
+                     (0, "2020-01-01", [4, 5]), (1, "2020-01-05", None)]
+
+
+def test_pipeline_rows_follow_dates_leads_and_members(tmp_path):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    pred.chunk({"ens": 1, "level": 1}).to_zarr(tmp_path / "pred.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    lead_times = [("24h", leads[1]), ("12h", leads[0])]
+    metrics = ["hydrostatic_rmse", "water_mass_kg", "water_mass_drift_pct_per_day"]
+    tables = []
+    for workers in (1, 2):
+        out = tmp_path / f"w{workers}"
+        runner.run_evaluation(
+            ["2020-01-01"], out / "summary.csv", workers=workers, verbose=False,
+            prediction_zarr=str(tmp_path / "pred.zarr"), ref_zarr=str(tmp_path / "ref.zarr"),
+            lead_times=lead_times, metrics=metrics,
+        )
+        tables.append([(out / name).read_text() for name in sorted(p.name for p in out.iterdir())])
+    expected = [
+        runner._evaluate_one(str(tmp_path / "pred.zarr"), str(tmp_path / "ref.zarr"),
+                             "2020-01-01", label, td, 1, 2, "joint", False, metrics=metrics)
+        for label, td in lead_times
+    ]
+    assert tables[0] == tables[1]
+    summary = sorted((r["lead_time_hours"], r["metric_name"], r["ensemble_member"], r["model_value"])
+                     for result in expected for r in result[0])
+    written = pd.read_csv(tmp_path / "w2" / "summary.csv")
+    assert sorted(zip(written.lead_time_hours, written.metric_name, written.ensemble_member,
+                      written.model_value)) == summary
+
+
+def _with_members(pred, count):
+    """Return the forecast with count members that differ from each other."""
+    members = []
+    for i in range(count):
+        member = pred.isel(ens=[0]).assign_coords(ens=[i])
+        member["surface_pressure"] = member.surface_pressure + 200. * i
+        member["t"] = member.t + 0.5 * i
+        members.append(member)
+    return xr.concat(members, dim="ens")
+
+
+def test_member_blocks_and_stores_match_one_task_per_date(tmp_path):
+    """Three members, two dates and two stores: one task per date against member blocks."""
+    pred, ref, leads = _two_dates()
+    pred = _with_members(pred, 3)
+    chunks = {"time": 1, "ens": 1, "level": 1}
+    pred.chunk(chunks).to_zarr(tmp_path / "both.zarr", zarr_format=2)
+    for i in range(2):
+        pred.isel(time=[i]).chunk(chunks).to_zarr(tmp_path / f"date{i}.zarr", zarr_format=2)
+    ref.chunk({"time": 1}).to_zarr(tmp_path / "ref.zarr", zarr_format=2)
+    dates = ["2020-01-01", "2020-01-02"]
+    lead_times = [("12h", leads[0]), ("24h", leads[1])]
+    metrics = ["hydrostatic_rmse", "geostrophic_rmse", "water_mass_kg", "total_energy_J",
+               "water_mass_drift_pct_per_day", "total_energy_drift_pct_per_day"]
+    predictions = {
+        # one worker plans one task per date, with all members, as before
+        1: str(tmp_path / "both.zarr"),
+        # six workers plan three member blocks of one member per date
+        6: [str(tmp_path / "date0.zarr"), str(tmp_path / "date1.zarr")],
+    }
+    tables = {}
+    for workers, prediction in predictions.items():
+        out = tmp_path / f"w{workers}"
+        runner.run_evaluation(
+            dates, out / "summary.csv", workers=workers, verbose=False,
+            prediction_zarr=prediction, ref_zarr=str(tmp_path / "ref.zarr"),
+            lead_times=lead_times, metrics=metrics,
+        )
+        tables[workers] = {p.name: p.read_text() for p in out.iterdir()}
+    assert tables[1] == tables[6]
+    # float() reads the text exactly; the fast float parser of read_csv does not
+    summary = pd.read_csv(tmp_path / "w6" / "summary.csv", dtype=str)
+    assert sorted(summary.ensemble_member.astype(int).unique()) == [0, 1, 2]
+    # the same values as a task of its own for each date, lead time and all members
+    for date in dates:
+        for label, lead in lead_times:
+            rows, *_ = runner._evaluate_one(
+                str(tmp_path / "both.zarr"), str(tmp_path / "ref.zarr"), f"{date}T00:00:00",
+                label, lead, 1, 1, "joint", False, metrics=metrics,
+            )
+            hours = lead / np.timedelta64(1, "h")
+            found = summary[summary.date.str.startswith(date)
+                            & (summary.lead_time_hours.astype(float) == hours)]
+            key = lambda r: (r["metric_name"], r["ensemble_member"])
+            expected = {key(r): r["model_value"] for r in rows}
+            actual = {(r.metric_name, int(r.ensemble_member)): float(r.model_value)
+                      for r in found.itertuples()}
+            assert actual == expected
+
+
+def test_compute_window_serves_shorter_windows_from_the_cache():
+    def unreadable():
+        raise RuntimeError("the window should come from the cache")
+
+    steps = np.arange(4)
+    series = xr.Dataset({"x": ("step", np.arange(4.) * 2.)}, coords={"step": steps})
+    cache = {}
+    first = runner._compute_window(series.chunk(), "step", cache, "key")
+    assert first.x.values.tolist() == [0., 2., 4., 6.]
+    # a window inside the cached one is cut from it; its own data are never read
+    broken = dask.array.from_delayed(dask.delayed(unreadable)(), shape=(2,), dtype=float)
+    inside = xr.Dataset({"x": ("step", broken)}, coords={"step": [1, 2]})
+    assert runner._compute_window(inside, "step", cache, "key").x.values.tolist() == [2., 4.]
+    # a longer window is computed and replaces the cached one
+    longer = xr.Dataset({"x": ("step", np.arange(6.))}, coords={"step": np.arange(6)})
+    assert runner._compute_window(longer.chunk(), "step", cache, "key").sizes["step"] == 6
+    assert cache["key"].sizes["step"] == 6
+    # without a cache every call computes
+    assert runner._compute_window(series.chunk(), "step", None, "key").sizes["step"] == 4
+
+
+def _four_lead_datasets():
+    """Return a forecast and reference with leads of 12, 24, 36 and 48 hours."""
+    pred, ref, _ = _two_lead_datasets()
+    leads = np.array([12, 24, 36, 48], dtype="timedelta64[h]")
+    init = pred.time.values[0]
+    ramp = np.arange(4)
+    pred = pred.isel(prediction_timedelta=[0, 1, 0, 1]).assign_coords(prediction_timedelta=leads)
+    ref = ref.isel(time=[0, 1, 0, 1]).assign_coords(time=init + leads)
+    pred["t"] = pred.t + xr.DataArray(0.7 * ramp, dims="prediction_timedelta")
+    ref["t"] = ref.t + xr.DataArray(0.7 * ramp, dims="time")
+    pred["surface_pressure"] = (pred.surface_pressure + 200 * pred.ens
+                                + xr.DataArray(30. * ramp, dims="prediction_timedelta"))
+    ref["surface_pressure"] = ref.surface_pressure + xr.DataArray(30. * ramp, dims="time")
+    return pred, ref, leads
+
+
+def test_longest_window_serves_the_shorter_leads_of_a_block(monkeypatch):
+    pred, ref, leads = _four_lead_datasets()
+    stores = {"pred": pred.chunk({"ens": 1, "level": 1}), "ref": ref.chunk({"time": 1})}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    lead_times = [("24h", leads[1]), ("48h", leads[3])]
+    expected = [
+        runner._evaluate_one("pred", "ref", "2020-01-01", label, td, i + 1, 2, "joint", False)
+        for i, (label, td) in enumerate(lead_times)
+    ]
+    served = []
+    compute_window = runner._compute_window
+
+    def spy(ds, dim, cache, key):
+        known = None if cache is None else cache.get(key)
+        hit = known is not None and bool(np.isin(ds[dim].values, known[dim].values).all())
+        served.append((key, hit))
+        return compute_window(ds, dim, cache, key)
+
+    monkeypatch.setattr(runner, "_compute_window", spy)
+    actual = runner._evaluate_block(
+        "pred", "ref", "2020-01-01", None, lead_times, 1, 2, "joint", False,
+    )
+    # the 48 h window is computed first, the 24 h window is cut from it
+    assert served == [("forecast", False), ("reference", False),
+                      ("forecast", True), ("reference", True)]
+    assert any(rows for result in actual for rows in result)
+    np.testing.assert_equal(_rows_for(actual, [0, 1]), _rows_for(expected, [0, 1]))
+
+
+def test_preload_reads_the_chunks_of_the_lead_times_once(monkeypatch):
+    pred, ref, leads = _four_lead_datasets()
+    reads = []
+
+    def counted(ds):
+        def read(block):
+            reads.append(block.shape)
+            return block
+        return ds.map(lambda var: var.copy(data=var.data.map_blocks(read, dtype=var.dtype)))
+
+    stores = {"pred": counted(pred.chunk({"ens": 1, "level": 1})),
+              "ref": counted(ref.chunk({"time": 1}))}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    lead_times = [("12h", leads[0]), ("24h", leads[1]), ("48h", leads[3])]
+    counts, rows = {}, {}
+    for preload_gb in (0., 4.):
+        reads.clear()
+        rows[preload_gb] = runner._evaluate_block(
+            "pred", "ref", "2020-01-01", None, lead_times, 1, 3, "joint", False,
+            preload_gb=preload_gb,
+        )
+        counts[preload_gb] = len(reads)
+    # a task that falls back to lazy reads is correct but slow, so this must fail
+    assert counts[4.] < counts[0.]
+    np.testing.assert_equal(_rows_for(rows[4.], [0, 1]), _rows_for(rows[0.], [0, 1]))
+
+
+def test_cli_sets_the_preload_budget(monkeypatch, tmp_path):
+    assert _config_of_cli_run(monkeypatch, tmp_path).preload_gb == runner.DEFAULT_PRELOAD_GB
+    assert _config_of_cli_run(monkeypatch, tmp_path, "--preload-gb", "0").preload_gb == 0.
+
+
+def test_reference_balance_is_computed_once_per_lead_time(monkeypatch):
+    pred, ref, leads = _two_lead_datasets()
+    pred["surface_pressure"] = pred.surface_pressure + 200 * pred.ens
+    stores = {"pred": pred, "ref": ref}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    calls = []
+
+    def counted(name):
+        function = getattr(runner, name)
+
+        def wrapped(ds, *args, **kwargs):
+            if "ens" not in ds.dims:  # the reference has no members
+                calls.append(name)
+            return function(ds, *args, **kwargs)
+
+        monkeypatch.setattr(runner, name, wrapped)
+
+    for name in ("compute_hydrostatic_imbalance", "compute_geostrophic_imbalance"):
+        counted(name)
+    rows, *_ = runner._evaluate_one(
+        "pred", "ref", "2020-01-01", "12h", leads[0], 1, 1, "joint", False,
+        metrics=["hydrostatic_rmse", "geostrophic_rmse"],
+    )
+    assert sorted(calls) == ["compute_geostrophic_imbalance", "compute_hydrostatic_imbalance"]
+    for metric in ("hydrostatic_rmse", "geostrophic_rmse"):
+        reference = {r["ensemble_member"]: r["ref_value"] for r in rows if r["metric_name"] == metric}
+        assert sorted(reference) == [0, 1] and len(set(reference.values())) == 1

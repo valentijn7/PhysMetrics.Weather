@@ -29,9 +29,10 @@ import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import dask
+import dask.array
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -111,8 +112,11 @@ SPECTRAL = {"spectrum", "effective_resolution_km", "small_scale_ratio",
 LAPSE = {"lapse_rate_w1_nh_mid", "lapse_rate_w1_sh_mid",
          "lapse_rate_w1_tropics", "lapse_rate_distribution"}
 METRICS = set(SERIES) | DRIFT.keys() | SPECTRAL | LAPSE
+NEEDED_VARS = set().union(T_NAMES, PHI_NAMES, U_NAMES, V_NAMES, Q_NAMES, MSL_NAMES,
+                          SP_NAMES, T2M_NAMES, ZSFC_NAMES)
 
 DEFAULT_WORKERS: int = 4
+DEFAULT_PRELOAD_GB: float = 4.0
 
 
 @dataclass
@@ -125,7 +129,8 @@ class EvaluationConfig:
         mode: Evaluation mode ('joint', 'ref', 'model').
         workers: Parallel worker process count.
         verbose: Enable detailed progress logging.
-        prediction_zarr: URL/Path to prediction dataset.
+        prediction_zarr: URL/Path to prediction dataset, or a list of stores that hold
+            different initialisation dates with the same variables and coordinates.
         ref_zarr: URL/Path to reference dataset.
         model_name: Name identifier for evaluated model.
         lead_times: List of (label, timedelta) lead times.
@@ -133,6 +138,7 @@ class EvaluationConfig:
         extended_spectra: Compute extra Q and 850hPa KE spectra.
         sp_ablation: Surface pressure derivation ablation mode.
         spectra: List of (variable_type, level_hpa) tuples for spectra evaluation.
+        preload_gb: Memory (GB) the run may fill with input data that lead times share.
     """
 
     dates: List[str]
@@ -140,7 +146,7 @@ class EvaluationConfig:
     mode: str = "joint"
     workers: int = DEFAULT_WORKERS
     verbose: bool = True
-    prediction_zarr: str = DEFAULT_MODEL_ZARR
+    prediction_zarr: Union[str, List[str]] = DEFAULT_MODEL_ZARR
     ref_zarr: str = REF_ZARR
     model_name: str = "model"
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None
@@ -150,8 +156,15 @@ class EvaluationConfig:
     spectra: Optional[List[Tuple[str, float]]] = None
 
     metrics: Optional[List[str]] = None
+    preload_gb: float = DEFAULT_PRELOAD_GB
 
     def __post_init__(self) -> None:
+        if isinstance(self.prediction_zarr, (list, tuple)):
+            stores = [str(store) for store in self.prediction_zarr]
+            if not stores:
+                raise ValueError("Give at least one prediction store")
+            # a list of one store runs exactly as that store alone
+            self.prediction_zarr = stores[0] if len(stores) == 1 else stores
         if self.metrics is not None:
             if not self.metrics or set(self.metrics) - METRICS:
                 raise ValueError(f"Choose one or more metrics from {sorted(METRICS)}")
@@ -478,9 +491,59 @@ def _budget_values(ds, ps, area, surface, level_dim, names):
     return values
 
 
+def _set_scheduler(threads: int) -> None:
+    """Use dask threads only for cores that no worker process occupies."""
+    if threads > 1:
+        dask.config.set(scheduler="threads", num_workers=threads)
+    else:
+        dask.config.set(scheduler="synchronous")
+
+
+def _open(source: Union[str, xr.Dataset]) -> xr.Dataset:
+    """Open a Zarr path, or reuse a dataset that a task has already opened."""
+    return source if isinstance(source, xr.Dataset) else open_zarr_anonymous(source)
+
+
+def _nearest_lead(
+    ds_init: xr.Dataset, pred_td_dim: str, lead_td: np.timedelta64,
+    cache: Optional[Dict[str, Any]] = None,
+) -> np.timedelta64:
+    """Return the forecast lead nearest to the requested one, skipping missing leads.
+
+    The available leads do not depend on the requested one, so a task finds them once.
+    """
+    leads = None if cache is None else cache.get("leads")
+    if leads is None:
+        leads = ds_init[pred_td_dim]
+        check_var = _find_var(ds_init, PHI_NAMES) or _find_var(ds_init, U_NAMES) or _find_var(ds_init, T_NAMES)
+        if check_var:
+            t_check = ds_init[check_var]
+            t_check = t_check.isel({d: 0 for d in t_check.dims if d != pred_td_dim}).compute()
+            valid_tds = t_check.dropna(dim=pred_td_dim)[pred_td_dim]
+            if len(valid_tds) > 0:
+                leads = valid_tds
+        if cache is not None:
+            cache["leads"] = leads
+    return leads.sel({pred_td_dim: lead_td}, method="nearest").values
+
+
+def _compute_window(
+    ds: xr.Dataset, dim: str, cache: Optional[Dict[str, Any]], key: str
+) -> xr.Dataset:
+    """Compute a window of time series once per task and reuse it for windows inside it."""
+    steps = ds[dim].values
+    known = None if cache is None else cache.get(key)
+    if known is not None and np.isin(steps, known[dim].values).all():
+        return known.sel({dim: steps})
+    ds = ds.compute()
+    if cache is not None and (known is None or np.isin(known[dim].values, steps).all()):
+        cache[key] = ds
+    return ds
+
+
 def _evaluate_one(
-    model_zarr_path: str,
-    ref_zarr_path: str,
+    model_zarr_path: Union[str, xr.Dataset],
+    ref_zarr_path: Union[str, xr.Dataset],
     date_str: str,
     lead_label: str,
     lead_td: np.timedelta64,
@@ -488,18 +551,20 @@ def _evaluate_one(
     total: int,
     mode: str,
     verbose: bool,
-    static_zarr_path: Optional[str] = None,
+    static_zarr_path: Optional[Union[str, xr.Dataset]] = None,
     model_name: str = "model",
     extended_spectra: bool = False,
     sp_ablation: str = "default",
     spectra: Optional[List[Tuple[str, float]]] = None,
     metrics: Optional[List[str]] = None,
+    threads: int = 1,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fetch, preprocess, and evaluate physics metrics for one date and lead time slice.
 
     Args:
-        model_zarr_path: URL or file path to model prediction Zarr.
-        ref_zarr_path: URL or file path to reference ground-truth Zarr.
+        model_zarr_path: URL or file path to model prediction Zarr, or an opened Dataset.
+        ref_zarr_path: URL or file path to reference ground-truth Zarr, or an opened Dataset.
         date_str: ISO date string for initialization time.
         lead_label: Human-readable lead time string (e.g. '12h', '5d').
         lead_td: Forecast lead time as numpy timedelta64.
@@ -511,11 +576,13 @@ def _evaluate_one(
         model_name: Identifier name for evaluated weather model.
         extended_spectra: Enable extra spectral calculations.
         sp_ablation: Surface pressure derivation ablation strategy.
+        threads: Dask threads for this evaluation.
+        cache: Results that earlier lead times of the same task computed (see _evaluate_block).
 
     Returns:
         Tuple of (summary_rows, ts_rows, spectrum_rows, lr_dist_rows).
     """
-    dask.config.set(scheduler="synchronous")
+    _set_scheduler(threads)
 
     def _log(msg: str) -> None:
         if verbose:
@@ -525,9 +592,9 @@ def _evaluate_one(
 
     ds_model_full = None
     if mode in ("joint", "prediction", "model"):
-        ds_model_full = open_zarr_anonymous(model_zarr_path)
+        ds_model_full = _open(model_zarr_path)
 
-    ds_ref_full = open_zarr_anonymous(ref_zarr_path)
+    ds_ref_full = _open(ref_zarr_path)
 
     if ds_model_full is not None and "init_time" in ds_model_full.dims:
         ds_model_full = ds_model_full.rename({"init_time": "time"})
@@ -566,7 +633,7 @@ def _evaluate_one(
     )
     ds_static = xr.Dataset()
     if needs_static:
-        source = open_zarr_anonymous(static_zarr_path) if static_zarr_path else ds_ref_full
+        source = _open(static_zarr_path) if static_zarr_path else ds_ref_full
         ds_static = load_static_fields(source)
     if needs_static and native and ds_model_full is not None:
         for coord in ("latitude", "longitude"):
@@ -631,22 +698,8 @@ def _evaluate_one(
             ds_model_t = ds_model_full.sel(time=init_time)
             pred_td_dim = _detect_pred_td_dim(ds_model_t)
             if pred_td_dim is not None and pred_td_dim in ds_model_t.dims:
-                check_var = _find_var(ds_model_t, PHI_NAMES) or _find_var(ds_model_t, U_NAMES) or _find_var(ds_model_t, T_NAMES)
-                if check_var:
-                    t_check = ds_model_t[check_var]
-                    dims_to_isel = {d: 0 for d in t_check.dims if d != pred_td_dim}
-                    t_check = t_check.isel(dims_to_isel).compute()
-                    valid_tds = t_check.dropna(dim=pred_td_dim)[pred_td_dim]
-                    if len(valid_tds) > 0:
-                        nearest_td = valid_tds.sel({pred_td_dim: lead_td}, method="nearest").values
-                        ds_model_t = ds_model_t.sel({pred_td_dim: nearest_td})
-                        actual_td = nearest_td
-                    else:
-                        ds_model_t = ds_model_t.sel({pred_td_dim: lead_td}, method="nearest")
-                        actual_td = ds_model_t.coords.get(pred_td_dim)
-                else:
-                    ds_model_t = ds_model_t.sel({pred_td_dim: lead_td}, method="nearest")
-                    actual_td = ds_model_t.coords.get(pred_td_dim)
+                actual_td = _nearest_lead(ds_model_t, pred_td_dim, lead_td, cache)
+                ds_model_t = ds_model_t.sel({pred_td_dim: actual_td})
 
                 if actual_td is not None:
                     actual_td_val = actual_td.values if hasattr(actual_td, "values") else actual_td
@@ -669,21 +722,7 @@ def _evaluate_one(
                     f"with {len(ens_members)} members."
                 )
 
-            _NEEDED_VARS = set()
-            var_tuples = (
-                T_NAMES,
-                PHI_NAMES,
-                U_NAMES,
-                V_NAMES,
-                Q_NAMES,
-                MSL_NAMES,
-                SP_NAMES,
-                T2M_NAMES,
-                ZSFC_NAMES,
-            )
-            for names in var_tuples:
-                _NEEDED_VARS.update(names)
-            drop_vars = [v for v in ds_model_t.data_vars if v.strip() not in _NEEDED_VARS]
+            drop_vars = [v for v in ds_model_t.data_vars if v.strip() not in NEEDED_VARS]
             if drop_vars:
                 ds_model_t = ds_model_t.drop_vars(drop_vars)
 
@@ -822,8 +861,10 @@ def _evaluate_one(
                             fields[name] = function(ds_pred_window, area_model, level_dim=model_level_dim_d)
                         except (ValueError, KeyError, AttributeError):
                             pass
-                ds_metrics = xr.Dataset(fields)
-                ds_metrics = ds_metrics.compute()
+                # a series built on the reference surface pressure at this lead's valid
+                # time holds for this lead only
+                ds_metrics = _compute_window(xr.Dataset(fields), pred_td_dim,
+                                             None if _use_ref_sp else cache, "forecast")
                 df_metrics = ds_metrics.to_dataframe().reset_index()
 
                 # all members share one reference budget time series
@@ -836,7 +877,8 @@ def _evaluate_one(
                         ref = ds_ref_full.sel(time=init_time + leads).chunk({"time": 1})
                         ps = _get_ps(ref, ds_static, level_dim=ref_level_dim)
                         values = _budget_values(ref, ps, area, z_sfc, ref_level_dim, ref_names)
-                        result = xr.Dataset(values).transpose("time").compute()
+                        result = _compute_window(xr.Dataset(values).transpose("time"), "time",
+                                                 cache, "reference")
                         if "water_mass_kg" in result:
                             ref_water = result.water_mass_kg.values
                         if "total_energy_J" in result:
@@ -863,19 +905,21 @@ def _evaluate_one(
                                 "sp_method": step_sp_method, "ensemble_member": m,
                             })
 
-                    ref_hydro, ref_geo = None, None
-                    if selected.intersection(SERIES[3:]):
-                        ref_ld = _detect_level_dim(ds_ref_t)
-                        try:
-                            if "hydrostatic_rmse" in selected:
-                                ref_hydro = float(compute_hydrostatic_imbalance(ds_ref_t, area, level_dim=ref_ld))
-                        except (ValueError, KeyError, AttributeError):
-                            pass
-                        try:
-                            if "geostrophic_rmse" in selected:
-                                ref_geo = float(compute_geostrophic_imbalance(ds_ref_t, area, level_dim=ref_ld))
-                        except (ValueError, KeyError, AttributeError):
-                            pass
+                    # the reference values are the same for every member
+                    if m == ens_members[0]:
+                        ref_hydro, ref_geo = None, None
+                        if selected.intersection(SERIES[3:]):
+                            ref_ld = _detect_level_dim(ds_ref_t)
+                            try:
+                                if "hydrostatic_rmse" in selected:
+                                    ref_hydro = float(compute_hydrostatic_imbalance(ds_ref_t, area, level_dim=ref_ld))
+                            except (ValueError, KeyError, AttributeError):
+                                pass
+                            try:
+                                if "geostrophic_rmse" in selected:
+                                    ref_geo = float(compute_geostrophic_imbalance(ds_ref_t, area, level_dim=ref_ld))
+                            except (ValueError, KeyError, AttributeError):
+                                pass
 
                     at_lead = df_m.loc[df_m[pred_td_dim] == lead_td]
                     for name, reference in zip(SERIES[3:], (ref_hydro, ref_geo)):
@@ -1085,6 +1129,229 @@ def _evaluate_one(
     return summary_rows, ts_rows, spectrum_rows, lr_dist_rows
 
 
+def _chunk_ids(data: Any, axis: int) -> np.ndarray:
+    """Number of the stored chunk that holds each position along an axis."""
+    sizes = data.chunks[axis] if isinstance(data, dask.array.Array) else (data.shape[axis],)
+    return np.repeat(np.arange(len(sizes)), sizes)
+
+
+def _whole_chunks(ds: xr.Dataset, dim: str, wanted: np.ndarray) -> xr.Dataset:
+    """Select every stored chunk along dim that holds one of the wanted positions.
+
+    Whole chunks cost no extra reads and keep the array layout, and so the rounding, of
+    lazily read data. Variables may be chunked differently; each keeps its chunks.
+    """
+    keep = np.zeros(ds.sizes[dim], dtype=bool)
+    for var in ds.data_vars.values():
+        if dim in var.dims:
+            chunk = _chunk_ids(var.data, var.get_axis_num(dim))
+            keep |= np.isin(chunk, chunk[wanted])
+    return ds.isel({dim: np.flatnonzero(keep)})
+
+
+def _preload(
+    datasets: List[Tuple[xr.Dataset, str, np.ndarray]], budget: float
+) -> List[xr.Dataset]:
+    """Read the stored chunks that hold the wanted positions along dim into memory, once.
+
+    Variables that metrics read are loaded one by one while the budget (bytes) lasts; all
+    other chunks stay lazy and are read where they are used, as before.
+    """
+    plans, hot = [], []
+    for ds, dim, wanted in datasets:
+        plan = {}
+        for name in sorted(NEEDED_VARS.intersection(ds.data_vars)):
+            data = ds[name].data
+            if dim not in ds[name].dims or not isinstance(data, dask.array.Array):
+                continue
+            axis = ds[name].get_axis_num(dim)
+            parts = [data.blocks[(slice(None),) * axis + (b,)] for b in range(data.numblocks[axis])]
+            blocks = np.unique(_chunk_ids(data, axis)[wanted])
+            size = sum(parts[b].nbytes for b in blocks)
+            if blocks.size and size <= budget:
+                budget -= size
+                plan[name] = (axis, parts)
+                hot += [(parts, b) for b in blocks]
+        plans.append(plan)
+    for (parts, b), part in zip(hot, dask.persist(*(parts[b] for parts, b in hot))):
+        parts[b] = part
+    return [ds.assign({name: ds[name].copy(data=dask.array.concatenate(parts, axis=axis))
+                       for name, (axis, parts) in plan.items()})
+            for (ds, _, _), plan in zip(datasets, plans)]
+
+
+def _select_inputs(
+    ds_model: Optional[xr.Dataset],
+    ds_ref: xr.Dataset,
+    date_str: str,
+    lead_times: List[Tuple[str, np.timedelta64]],
+    metrics: Optional[List[str]],
+    preload_gb: float,
+    cache: Dict[str, Any],
+) -> Tuple[Optional[xr.Dataset], xr.Dataset]:  # preload_gb: this task's share
+    """Keep the forecast steps and reference times of one date and preload the lead times.
+
+    The selection contains everything _evaluate_one reads for these lead times. The data at
+    the lead times are read into memory once, while the drift windows stream lazily and are
+    computed once per task (see _compute_window).
+    """
+    init_time = np.datetime64(date_str, "ns")
+    selected = set(METRICS if metrics is None else metrics)
+    series = bool(selected.intersection(SERIES) or selected.intersection(DRIFT))
+    drift = bool(selected.intersection(DRIFT))
+    valid_times = {init_time + lead_td for _, lead_td in lead_times}
+    ref_times = set(valid_times)
+    preload = []
+    if ds_model is not None:
+        ds_model = _whole_chunks(ds_model, "time", ds_model.get_index("time").get_loc(init_time))
+        pred_td_dim = _detect_pred_td_dim(ds_model)
+        if pred_td_dim is not None:
+            ds_init = ds_model.sel(time=init_time)
+            steps = ds_init[pred_td_dim].values
+            leads, keep, valid_times = set(), set(), set()
+            for _, lead_td in lead_times:
+                # same lead and drift window as the per-lead evaluation
+                actual = _nearest_lead(ds_init, pred_td_dim, lead_td, cache)
+                end = DRIFT_WINDOW_END.get(int(actual / np.timedelta64(1, "h")), actual)
+                window = steps[(steps >= np.timedelta64(12, "h")) & (steps <= end)]
+                if not series or len(window) < 2:
+                    window = steps[:0]
+                leads.add(actual)
+                keep.update(window)
+                valid_times.add(init_time + actual)
+                if drift:
+                    ref_times.update(init_time + window)
+            ref_times.update(valid_times)
+            ds_model = _whole_chunks(ds_model, pred_td_dim,
+                                     np.flatnonzero(np.isin(steps, list(keep | leads))))
+            # the full suite loads whole fields at each lead; series read few levels
+            if metrics is None:
+                steps = ds_model[pred_td_dim].values
+                preload.append((ds_model, pred_td_dim, np.flatnonzero(np.isin(steps, list(leads)))))
+    wanted = np.flatnonzero(np.isin(ds_ref.time.values, list(ref_times)))
+    if not wanted.size:
+        raise KeyError("No reference time matches the forecast")
+    ds_ref = _whole_chunks(ds_ref, "time", wanted)
+    # every member reads the reference at the valid times
+    preload.insert(0, (ds_ref, "time", np.flatnonzero(np.isin(ds_ref.time.values, list(valid_times)))))
+    loaded = _preload(preload, preload_gb * 1e9)
+    return (loaded[1] if len(loaded) > 1 else ds_model), loaded[0]
+
+
+def _load_coords(ds: xr.Dataset) -> xr.Dataset:
+    """Load lazy coordinates once; Gaussian grids otherwise re-read them on every use."""
+    return ds.assign_coords({name: coord.compute() for name, coord in ds.coords.items()
+                             if coord.chunks})
+
+
+def _evaluate_block(
+    model_zarr_path: str,
+    ref_zarr_path: str,
+    date_str: str,
+    members: Optional[List[int]],
+    lead_times: List[Tuple[str, np.timedelta64]],
+    first: int,
+    total: int,
+    mode: str,
+    verbose: bool,
+    static_zarr_path: Optional[str] = None,
+    model_name: str = "model",
+    extended_spectra: bool = False,
+    sp_ablation: str = "default",
+    spectra: Optional[List[Tuple[str, float]]] = None,
+    metrics: Optional[List[str]] = None,
+    threads: int = 1,
+    preload_gb: float = DEFAULT_PRELOAD_GB,
+) -> List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]]:
+    """Evaluate all lead times of one date for a block of ensemble members.
+
+    The stores are opened once and the data that the lead times share are read once,
+    instead of once per lead time. Arguments not listed match _evaluate_one.
+
+    Args:
+        members: Positions of the ensemble members in this block, or None for all members.
+        lead_times: List of (label, timedelta) lead times.
+        first: Evaluation counter of the first lead time, for progress messages.
+        threads: Dask threads for this task.
+        preload_gb: Memory (GB) this task may fill with inputs; the rest is read lazily.
+
+    Returns:
+        One (summary_rows, ts_rows, spectrum_rows, lr_dist_rows) tuple per lead time, or the
+        exception that lead time raised.
+    """
+    _set_scheduler(threads)
+    ds_model = None
+    cache: Dict[str, Any] = {}
+    if mode in ("joint", "prediction", "model"):
+        ds_model = _load_coords(open_zarr_anonymous(model_zarr_path))
+        if "init_time" in ds_model.dims:
+            ds_model = ds_model.rename({"init_time": "time"})
+        try:  # missing leads are found on the first member of the store, as before
+            ds_init = ds_model.sel(time=np.datetime64(date_str, "ns"))
+            pred_td_dim = _detect_pred_td_dim(ds_init)
+            if pred_td_dim in ds_init.dims:
+                _nearest_lead(ds_init, pred_td_dim, lead_times[0][1], cache)
+        except (KeyError, ValueError, AttributeError, RuntimeError, OSError):
+            pass  # each lead time then finds its lead, or reports the failure, as before
+        if members is not None:
+            ens_dim = _detect_ensemble_dim(ds_model)
+            # positions alone would relabel the members of later blocks
+            if ens_dim not in ds_model.coords:
+                ds_model = ds_model.assign_coords({ens_dim: np.arange(ds_model.sizes[ens_dim])})
+            ds_model = ds_model.isel({ens_dim: members})
+    ds_ref = _load_coords(open_zarr_anonymous(ref_zarr_path))
+    if "valid_time" in ds_ref.dims:
+        ds_ref = ds_ref.rename({"valid_time": "time"})
+    # static fields come from the first time of the full reference store
+    static = static_zarr_path or ds_ref
+    try:
+        ds_model, ds_ref = _select_inputs(ds_model, ds_ref, date_str, lead_times, metrics,
+                                          preload_gb, cache)
+    except (KeyError, ValueError, AttributeError, RuntimeError, OSError) as exc:
+        # each lead time then reads lazily, or reports the missing data, as before
+        if verbose:
+            print(f"  {date_str}: reading lazily ({exc})", flush=True)
+
+    def window_end(i: int) -> np.timedelta64:
+        lead_td = lead_times[i][1]
+        return DRIFT_WINDOW_END.get(int(lead_td / np.timedelta64(1, "h")), lead_td)
+
+    # the longest drift window first, so shorter windows reuse its series
+    results: List[Any] = [None] * len(lead_times)
+    for i in sorted(range(len(lead_times)), key=window_end, reverse=True):
+        lead_label, lead_td = lead_times[i]
+        # a failing lead time loses only its own rows, as when it was a task of its own
+        try:
+            results[i] = _evaluate_one(
+                ds_model, ds_ref, date_str, lead_label, lead_td, first + i, total, mode, verbose,
+                static, model_name, extended_spectra, sp_ablation, spectra, metrics,
+                threads=threads, cache=cache,
+            )
+        except (KeyError, ValueError, AttributeError, RuntimeError, OSError) as exc:
+            results[i] = exc
+    return results
+
+
+def _layout_difference(first: xr.Dataset, other: xr.Dataset) -> Optional[str]:
+    """Name what differs between two prediction stores apart from their dates, if anything."""
+    pair = (first, other)
+    variables = [{name: var.dims for name, var in ds.data_vars.items()} for ds in pair]
+    if variables[0] != variables[1]:
+        return "variables or their dimensions"
+    sizes = [{dim: size for dim, size in ds.sizes.items() if dim != "time"} for ds in pair]
+    for dim in sorted(set(sizes[0]) | set(sizes[1])):
+        if sizes[0].get(dim) != sizes[1].get(dim):
+            return f"the size of dimension {dim} ({sizes[0].get(dim)} and {sizes[1].get(dim)})"
+    for name in sorted(set(first.indexes) | set(other.indexes)):
+        if name == "time":
+            continue
+        if name not in first.indexes or name not in other.indexes or not (
+            first.get_index(name).equals(other.get_index(name))
+        ):
+            return f"coordinate {name}"
+    return None
+
+
 # ============================================================================
 # Object-Oriented Evaluation Pipeline
 # ============================================================================
@@ -1096,25 +1363,123 @@ class EvaluationPipeline:
     def __init__(self, config: EvaluationConfig) -> None:
         """Initialize pipeline with evaluation configuration."""
         self.config = config
+        self._opened: Dict[str, xr.Dataset] = {}
+
+    def _prediction(self, store: str) -> xr.Dataset:
+        """Open a prediction store once while tasks are planned, with its dates along time."""
+        if store not in self._opened:
+            ds = open_zarr_anonymous(store)
+            if "init_time" in ds.dims:
+                ds = ds.rename({"init_time": "time"})
+            self._opened[store] = ds
+        return self._opened[store]
+
+    def _date_stores(self) -> Dict[str, str]:
+        """Find the prediction store that holds each date.
+
+        Several stores must have the same variables, dimensions and coordinates apart from
+        time, and no date may be in two of them. A date that no store holds goes to the first
+        store, whose task then reports the date as missing, as with a single store.
+        """
+        stores = self.config.prediction_zarr
+        if isinstance(stores, str) or self.config.mode not in ("joint", "prediction", "model"):
+            first = stores if isinstance(stores, str) else stores[0]
+            return dict.fromkeys(self.config.dates, first)
+        owner: Dict[np.datetime64, str] = {}
+        for store in stores:
+            ds = self._prediction(store)
+            if "time" not in ds.dims:
+                raise ValueError(f"Prediction store {store} has no time dimension")
+            difference = _layout_difference(self._prediction(stores[0]), ds)
+            if difference:
+                raise ValueError(
+                    f"Prediction stores {stores[0]} and {store} differ in {difference}"
+                )
+            for time in ds.get_index("time").values.astype("datetime64[ns]"):
+                if time in owner:
+                    raise ValueError(
+                        f"Date {np.datetime_as_string(time, unit='s')} is in both prediction "
+                        f"stores {owner[time]} and {store}"
+                    )
+                owner[time] = store
+        return {
+            date_str: owner.get(np.datetime64(date_str, "ns"), stores[0])
+            for date_str in self.config.dates
+        }
+
+    def _work_items(
+        self, stores: Optional[Dict[str, str]] = None
+    ) -> List[Tuple[int, str, Optional[List[int]]]]:
+        """Split each date into blocks of ensemble members, enough to keep all workers busy.
+
+        Args:
+            stores: The prediction store of each date (default: from _date_stores).
+        """
+        if stores is None:
+            stores = self._date_stores()
+        starts, times = np.array([], dtype=int), set()
+        if self.config.mode in ("joint", "prediction", "model"):
+            try:
+                cuts = None
+                for store in dict.fromkeys(stores.values()):
+                    ds = self._prediction(store)
+                    ens_dim = _detect_ensemble_dim(ds)
+                    if ens_dim:
+                        # a block starts only where every variable of every store starts
+                        # a stored chunk
+                        if cuts is None:
+                            cuts = np.ones(ds.sizes[ens_dim], dtype=bool)
+                        for var in ds.data_vars.values():
+                            if ens_dim in var.dims:
+                                cuts &= np.diff(
+                                    _chunk_ids(var.data, var.get_axis_num(ens_dim)), prepend=-1
+                                ) > 0
+                    if "time" in ds.dims:
+                        times.update(ds["time"].values)
+                if cuts is not None:
+                    n = len(cuts)
+                    starts = np.maximum.accumulate(np.where(cuts, np.arange(n), 0))
+            except Exception as exc:  # the tasks then report unreadable stores as before
+                if self.config.verbose:
+                    print(f"  One task per date: {exc}")
+        dates = self.config.dates
+        blocks = min(len(set(starts)), -(-self.config.workers // max(len(dates), 1)))
+        # members fall into blocks of about equal size, whole stored chunks at a time
+        group = starts * blocks // max(len(starts), 1)
+        items: List[Tuple[int, str, Optional[List[int]]]] = []
+        for d, date_str in enumerate(dates):
+            # a date missing from the forecast gives one error row per lead time
+            if blocks > 1 and np.datetime64(date_str, "ns") in times:
+                for g in np.unique(group):
+                    items.append((d, date_str, np.flatnonzero(group == g).tolist()))
+            else:
+                items.append((d, date_str, None))
+        return items
 
     def run(self) -> pd.DataFrame:
         """Execute the physics evaluation pipeline across all requested dates and lead times."""
-        work_items = [
-            (date_str, lead_label, lead_td)
-            for date_str in self.config.dates
-            for lead_label, lead_td in self.config.lead_times
-        ]
-        n_combos = len(work_items)
+        lead_times = self.config.lead_times
+        n_combos = len(self.config.dates) * len(lead_times)
+        stores = self._date_stores()
+        work_items = self._work_items(stores)
+        self._opened.clear()  # each task opens its own store again
+        tasks = max(min(self.config.workers, len(work_items)), 1)
+        threads = -(-self.config.workers // max(len(work_items), 1))
+        # --preload-gb bounds the whole run, so split it over the tasks running at once
 
         if self.config.verbose:
+            prediction = self.config.prediction_zarr
+            if not isinstance(prediction, str):
+                prediction = f"{len(prediction)} stores, the first {prediction[0]}"
             print("\n" + "=" * 70)
             print("  PHYSICS EVALUATION — WeatherBench 2 Zarr Streaming")
             print("=" * 70)
-            print(f"  Prediction : {self.config.prediction_zarr}")
+            print(f"  Prediction : {prediction}")
             print(f"  Reference  : {self.config.ref_zarr}")
             print(f"  Dates      : {len(self.config.dates)}")
-            print(f"  Lead times : {[label for label, _ in self.config.lead_times]}")
+            print(f"  Lead times : {[label for label, _ in lead_times]}")
             print(f"  Total evals: {n_combos}")
+            print(f"  Tasks      : {len(work_items)} ({threads} threads each)")
             print(f"  Workers    : {self.config.workers}")
             print(f"  Mode       : {self.config.mode}")
             print(f"  Output     : {self.config.output_csv}")
@@ -1124,20 +1489,21 @@ class EvaluationPipeline:
         all_ts_rows: List[Dict[str, Any]] = []
         all_spectrum_rows: List[Dict[str, Any]] = []
         all_lr_dist_rows: List[Dict[str, Any]] = []
+        results: List[Any] = [None] * len(work_items)
 
         TASK_TIMEOUT = 600
 
         with ProcessPoolExecutor(max_workers=self.config.workers) as pool:
             futures = {}
-            for idx, (date_str, lead_label, lead_td) in enumerate(work_items, 1):
+            for idx, (d, date_str, members) in enumerate(work_items):
                 fut = pool.submit(
-                    _evaluate_one,
-                    self.config.prediction_zarr,
+                    _evaluate_block,
+                    stores[date_str],
                     self.config.ref_zarr,
                     date_str,
-                    lead_label,
-                    lead_td,
-                    idx,
+                    members,
+                    lead_times,
+                    d * len(lead_times) + 1,
                     n_combos,
                     self.config.mode,
                     self.config.verbose,
@@ -1147,44 +1513,30 @@ class EvaluationPipeline:
                     self.config.sp_ablation,
                     self.config.spectra,
                     self.config.metrics,
+                    threads,
+                    self.config.preload_gb / tasks,
                 )
-                futures[fut] = (idx, date_str, lead_label)
+                futures[fut] = (idx, date_str)
 
             completed_futures = as_completed(futures)
             if self.config.verbose and tqdm is not None:
                 completed_futures = tqdm(
                     completed_futures,
-                    total=n_combos,
+                    total=len(work_items),
                     desc="Evaluating physics metrics",
-                    unit="eval",
+                    unit="task",
                 )
 
             for fut in completed_futures:
-                idx, date_str, lead_label = futures[fut]
+                idx, date_str = futures[fut]
                 try:
-                    res = fut.result(timeout=TASK_TIMEOUT)
-                    summary_rows, ts_rows, spectrum_rows, lr_dist_rows = res
-                    for r in summary_rows:
-                        if r.get("metric_name") == "ERROR" and self.config.verbose:
-                            err_msg = (
-                                f"  ⚠ Data loading failed for {date_str} ({lead_label}). "
-                                f"Verify that {date_str} exists in your prediction "
-                                f"and reference Zarr stores."
-                            )
-                            if tqdm is not None:
-                                tqdm.write(err_msg)
-                            else:
-                                print(err_msg)
-                    all_rows.extend(summary_rows)
-                    all_ts_rows.extend(ts_rows)
-                    all_spectrum_rows.extend(spectrum_rows)
-                    all_lr_dist_rows.extend(lr_dist_rows)
+                    results[idx] = fut.result(timeout=TASK_TIMEOUT)
                 except TimeoutError:
                     if self.config.metrics is not None:
                         raise
                     if self.config.verbose:
                         print(
-                            f"\n  ⚠ Task {idx} ({date_str} {lead_label}) "
+                            f"\n  ⚠ Task {idx + 1} ({date_str}) "
                             f"timed out after {TASK_TIMEOUT}s."
                         )
                 except (
@@ -1195,10 +1547,45 @@ class EvaluationPipeline:
                     OSError,
                     IOError,
                 ) as exc:
+                    results[idx] = [exc] * len(lead_times)
+
+        # Each (date, lead time) gets the outcome it had as one task over all members:
+        # a failure in any member block fails it. Rows follow date, lead time and member.
+        markers = ("ERROR", "ALL_METRICS_FAILED")
+        for d, date_str in enumerate(self.config.dates):
+            blocks = [res for k, res in enumerate(results) if work_items[k][0] == d and res]
+            for i, (lead_label, _) in enumerate(lead_times):
+                parts = [b[i] for b in blocks]
+                failed = next((p for p in parts if isinstance(p, Exception)), None)
+                if failed is not None:
                     if self.config.metrics is not None:
-                        raise
+                        raise failed
                     if self.config.verbose:
-                        print(f"\n  ⚠ Worker exception (task {idx}): {exc}")
+                        print(f"\n  ⚠ Worker exception ({date_str} {lead_label}): {failed}")
+                    continue
+                error = [r for p in parts for r in p[0] if r.get("metric_name") == "ERROR"]
+                if error:
+                    if self.config.verbose:
+                        err_msg = (
+                            f"  ⚠ Data loading failed for {date_str} ({lead_label}). "
+                            f"Verify that {date_str} exists in your prediction "
+                            f"and reference Zarr stores."
+                        )
+                        if tqdm is not None:
+                            tqdm.write(err_msg)
+                        else:
+                            print(err_msg)
+                    all_rows.append(error[0])
+                    continue
+                rows = [[r for r in p[0] if r.get("metric_name") not in markers] for p in parts]
+                if not any(rows) and not any(p[1] or p[2] or p[3] for p in parts):
+                    all_rows.extend([r for p in parts for r in p[0]][:1])
+                    continue
+                for summary_rows, (_, ts_rows, spectrum_rows, lr_dist_rows) in zip(rows, parts):
+                    all_rows.extend(summary_rows)
+                    all_ts_rows.extend(ts_rows)
+                    all_spectrum_rows.extend(spectrum_rows)
+                    all_lr_dist_rows.extend(lr_dist_rows)
 
         if not any((all_rows, all_ts_rows, all_spectrum_rows, all_lr_dist_rows)):
             if self.config.verbose:
@@ -1265,7 +1652,7 @@ def run_evaluation(
     mode: str = "joint",
     workers: int = DEFAULT_WORKERS,
     verbose: bool = True,
-    prediction_zarr: str = DEFAULT_MODEL_ZARR,
+    prediction_zarr: Union[str, List[str]] = DEFAULT_MODEL_ZARR,
     ref_zarr: str = REF_ZARR,
     model_name: str = "model",
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None,
@@ -1274,6 +1661,7 @@ def run_evaluation(
     sp_ablation: str = "default",
     spectra: Optional[List[Tuple[str, float]]] = None,
     metrics: Optional[List[str]] = None,
+    preload_gb: float = DEFAULT_PRELOAD_GB,
 ) -> pd.DataFrame:
     """Backward-compatible wrapper function for running evaluation pipeline.
 
@@ -1283,7 +1671,8 @@ def run_evaluation(
         mode: Evaluation mode ('joint', 'ref', 'model').
         workers: Parallel worker process count.
         verbose: Enable detailed progress logging.
-        prediction_zarr: URL/Path to prediction dataset.
+        prediction_zarr: URL/Path to prediction dataset, or a list of stores that hold
+            different initialisation dates with the same variables and coordinates.
         ref_zarr: URL/Path to reference dataset.
         model_name: Name identifier for evaluated model.
         lead_times: Optional list of (label, timedelta) lead times.
@@ -1291,6 +1680,7 @@ def run_evaluation(
         extended_spectra: Compute extra Q and 850hPa KE spectra.
         sp_ablation: Surface pressure derivation ablation mode.
         spectra: List of (variable, level) tuples for spectral analysis.
+        preload_gb: Memory (GB) the run may fill with input data that lead times share.
 
     Returns:
         pandas DataFrame containing output evaluation summary table.
@@ -1310,6 +1700,7 @@ def run_evaluation(
         sp_ablation=sp_ablation,
         spectra=spectra,
         metrics=metrics,
+        preload_gb=preload_gb,
     )
     pipeline = EvaluationPipeline(config)
     return pipeline.run()
@@ -1356,8 +1747,9 @@ def main() -> None:
     parser.add_argument(
         "--prediction-zarr",
         type=str,
+        nargs="+",
         default=DEFAULT_MODEL_ZARR,
-        help="Path/URL to prediction Zarr.",
+        help="Path/URL to prediction Zarr, or several stores that hold different dates.",
     )
     parser.add_argument(
         "--ref-zarr", type=str, default=REF_ZARR, help="Path/URL to reference Zarr."
@@ -1389,6 +1781,11 @@ def main() -> None:
 
     parser.add_argument("--metrics", nargs="+", choices=sorted(METRICS),
                         help="Compute the named diagnostics (default: standard suite).")
+    parser.add_argument(
+        "--preload-gb", type=float, default=DEFAULT_PRELOAD_GB,
+        help="Memory (GB) the whole run may fill with input data that several lead times "
+             f"share (default: {DEFAULT_PRELOAD_GB:g}); the rest is read lazily.",
+    )
     args = parser.parse_args()
     dates = _resolve_dates(args)
 
@@ -1416,6 +1813,7 @@ def main() -> None:
         sp_ablation=args.sp_ablation,
         spectra=spec_list,
         metrics=args.metrics,
+        preload_gb=args.preload_gb,
     )
 
 
