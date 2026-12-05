@@ -11,6 +11,11 @@ import pytest
 import xarray as xr
 
 from physmetrics_weather import run_all_metrics as runner
+from physmetrics_weather.physics_metrics import (
+    compute_dry_air_mass,
+    derive_surface_pressure,
+    get_grid_cell_area,
+)
 
 from physmetrics_weather.run_all_metrics import (
     _align_ref_to_model,
@@ -56,23 +61,142 @@ def test_grids_match():
     assert _grids_match(ds_a, ds_c) is False
 
 
-def test_align_ref_to_model():
-    """Test grid alignment between reference and model datasets."""
-    lats_ref = np.linspace(90, -90, 33)
-    lats_mod = np.linspace(90, -90, 32)
-    lons = np.linspace(0, 350, 64)
+def _latitude_field(lats, lons):
+    """A field whose value is its own latitude, so any relabelling shows."""
+    values = np.broadcast_to(np.asarray(lats)[:, None], (len(lats), len(lons)))
+    return xr.Dataset(
+        data_vars={"temp": (["latitude", "longitude"], values.copy())},
+        coords={"latitude": lats, "longitude": lons},
+    )
 
-    ds_ref = xr.Dataset(
-        data_vars={"temp": (["latitude", "longitude"], np.zeros((33, 64)))},
-        coords={"latitude": lats_ref, "longitude": lons},
-    )
-    ds_mod = xr.Dataset(
-        data_vars={"temp": (["latitude", "longitude"], np.zeros((32, 64)))},
-        coords={"latitude": lats_mod, "longitude": lons},
-    )
+
+@pytest.mark.parametrize("model_lats", [
+    np.linspace(90, -90, 33)[:-1],          # same order, no south pole
+    np.linspace(90, -90, 33)[1:],           # same order, no north pole
+    np.linspace(90, -90, 33)[::-1],         # reversed, both poles
+    np.linspace(90, -90, 33)[:-1][::-1],    # reversed, no south pole
+    np.linspace(90, -90, 33)[1:][::-1],     # reversed, no north pole
+])
+def test_align_ref_to_model(model_lats):
+    """The reference is reordered and trimmed, never relabelled."""
+    lons = np.linspace(0, 350, 64)
+    ds_ref = _latitude_field(np.linspace(90, -90, 33), lons)
+    ds_mod = _latitude_field(model_lats, lons)
 
     aligned = _align_ref_to_model(ds_ref, ds_mod)
-    assert aligned.sizes["latitude"] == 32
+    np.testing.assert_array_equal(aligned.latitude, model_lats)
+    xr.testing.assert_allclose(aligned.temp, ds_mod.temp)
+
+
+@pytest.mark.parametrize("model_lats", [
+    np.linspace(90, -90, 32),                    # 32 rows that are not 33 minus a pole
+    np.linspace(90, -90, 33) - 2.8125,           # shifted by half a row
+    np.linspace(90, -90, 33)[::2].repeat(2)[:33],  # neither order
+])
+def test_align_ref_to_model_rejects_other_latitudes(model_lats):
+    lons = np.linspace(0, 350, 64)
+    ds_ref = _latitude_field(np.linspace(90, -90, 33), lons)
+    ds_mod = _latitude_field(model_lats, lons)
+    with pytest.raises(ValueError, match="Latitude mismatch"):
+        _align_ref_to_model(ds_ref, ds_mod)
+
+
+def _hemisphere_datasets(reference_order):
+    """A perfect forecast (south to north) whose lapse rate differs by hemisphere.
+
+    The 500-850 hPa layer is 4 km thick and cools by gamma K/km, with gamma 8 K/km in the
+    north and 5 K/km in the south, plus a small longitude spread. The reference holds the
+    same state, stored in reference_order, with an asymmetric orography.
+    """
+    init = np.datetime64("2020-01-01", "ns")
+    leads = np.array([12, 24], dtype="timedelta64[h]")
+    lats = np.linspace(-90, 90, 13)
+    lons = np.arange(0., 360., 45.)
+    gamma = np.where(lats > 0, 8., np.where(lats < 0, 5., 6.5))[:, None] + (
+        0.1 * np.arange(lons.size)[None, :])
+    g = 9.80665
+    phi850 = np.full(gamma.shape, 1500. * g)
+    t850 = np.full(gamma.shape, 285.)
+    shape = (leads.size, 2, lats.size, lons.size)
+    phi = np.broadcast_to(np.stack([phi850 + 4000. * g, phi850]), shape)
+    t = np.broadcast_to(np.stack([t850 - 4. * gamma, t850]), shape)
+    # orography only in the north and surface pressure that varies with latitude
+    orography = np.where(lats > 20, 3000. * g, 0.)[:, None] + np.zeros(lons.size)
+    msl = 101325. + 10. * lats[:, None] + np.zeros(lons.size)
+    dims = ("time", "level", "latitude", "longitude")
+    ref = xr.Dataset(
+        {
+            "temperature": (dims, t.copy()),
+            "geopotential": (dims, phi.copy()),
+            "specific_humidity": (dims, np.full(shape, 0.005)),
+            "mean_sea_level_pressure": (("time", "latitude", "longitude"), np.broadcast_to(
+                msl, (leads.size, lats.size, lons.size)).copy()),
+        },
+        coords={"time": init + leads, "level": [500., 850.],
+                "latitude": lats, "longitude": lons},
+    )
+    pred = ref.rename(time="prediction_timedelta")
+    pred = pred.assign_coords(prediction_timedelta=leads).expand_dims(time=[init])
+    ref["geopotential_at_surface"] = (("latitude", "longitude"), orography)
+    if reference_order == "north_to_south":
+        ref = ref.isel(latitude=slice(None, None, -1))
+    return pred, ref, leads
+
+
+LAPSE_REGIONS = ["lapse_rate_w1_nh_mid", "lapse_rate_w1_sh_mid", "lapse_rate_w1_tropics"]
+
+
+@pytest.mark.parametrize("reference_order", ["south_to_north", "north_to_south"])
+def test_perfect_forecast_lapse_rates_match_in_every_region(monkeypatch, reference_order):
+    pred, ref, leads = _hemisphere_datasets(reference_order)
+    stores = {"pred": pred, "ref": ref}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    rows, _, _, distribution = runner._evaluate_one(
+        "pred", "ref", "2020-01-01", "24h", leads[-1], 1, 1, "joint", False,
+        metrics=LAPSE_REGIONS + ["lapse_rate_distribution"],
+    )
+    values = {r["metric_name"]: r["model_value"] for r in rows}
+    assert sorted(values) == sorted(LAPSE_REGIONS)
+    np.testing.assert_allclose([values[k] for k in LAPSE_REGIONS], 0., atol=1e-9)
+    table = pd.DataFrame(distribution)
+    assert set(table.region) == {"tropics", "nh_mid", "sh_mid"}
+    np.testing.assert_allclose(table.freq_pred, table.freq_ref)
+
+
+def test_reference_on_other_latitudes_gives_no_lapse_rates(monkeypatch):
+    pred, ref, leads = _hemisphere_datasets("south_to_north")
+    ref = ref.assign_coords(latitude=ref.latitude + 7.5)
+    stores = {"pred": pred, "ref": ref}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    rows, _, _, distribution = runner._evaluate_one(
+        "pred", "ref", "2020-01-01", "24h", leads[-1], 1, 1, "joint", False,
+        metrics=LAPSE_REGIONS + ["lapse_rate_distribution"],
+    )
+    assert not distribution
+    assert not [r for r in rows if r["metric_name"] in LAPSE_REGIONS]
+
+
+def test_forecast_budgets_use_orography_at_its_own_latitude(monkeypatch):
+    """Forecast surface pressure comes from its sea-level pressure and the reference orography."""
+    series = {}
+    for order in ("south_to_north", "north_to_south"):
+        pred, ref, leads = _hemisphere_datasets(order)
+        stores = {"pred": pred, "ref": ref}
+        monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+        _, rows, *_ = runner._evaluate_one(
+            "pred", "ref", "2020-01-01", "24h", leads[-1], 1, 1, "joint", False,
+            metrics=["dry_mass_Eg"],
+        )
+        series[order] = [r["dry_mass_Eg"] for r in rows]
+    # expected: the same physics functions on fields that share one latitude order
+    pred, ref, leads = _hemisphere_datasets("south_to_north")
+    state = pred.isel(time=0, prediction_timedelta=-1)
+    ps = derive_surface_pressure(state, ref[["geopotential_at_surface"]])
+    expected = float(compute_dry_air_mass(state, ps, get_grid_cell_area(state),
+                                          q_name="specific_humidity"))
+    assert len(series["south_to_north"]) == 2
+    np.testing.assert_allclose(series["south_to_north"], expected, rtol=1e-12)
+    np.testing.assert_allclose(series["north_to_south"], expected, rtol=1e-12)
 
 
 def _two_lead_datasets():

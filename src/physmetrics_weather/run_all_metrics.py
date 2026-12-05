@@ -55,6 +55,7 @@ from physmetrics_weather.physics_metrics import (
     _find_effective_resolution,
     _find_var,
     _compute_tcwv,
+    _orient_latitude,
     compute_dry_air_mass,
     compute_total_energy,
     compute_water_mass,
@@ -347,7 +348,9 @@ def _align_ref_to_model(
         Spatially reindexed and coordinate-aligned reference Dataset.
 
     Raises:
-        ValueError: If latitude or longitude grid shapes mismatch severely.
+        ValueError: If the longitude counts differ, or the reference latitudes (after
+            dropping at most one pole row) are neither the model latitudes nor
+            those reversed.
     """
     n_ref = ds_ref.sizes.get(lat_name, 0)
     n_model = ds_model.sizes.get(lat_name, 0)
@@ -360,20 +363,27 @@ def _align_ref_to_model(
         )
 
     if n_ref == n_model:
-        result = ds_ref
+        candidates = [ds_ref]
     elif n_ref == n_model + 1:
-        lats = ds_ref[lat_name].values
-        if lats[0] > lats[-1]:
-            result = ds_ref.isel({lat_name: slice(0, -1)})
-        else:
-            result = ds_ref.isel({lat_name: slice(1, None)})
+        # the reference has one more pole row; drop the one the model lacks
+        candidates = [ds_ref.isel({lat_name: slice(0, -1)}),
+                      ds_ref.isel({lat_name: slice(1, None)})]
     else:
         raise ValueError(
             f"Latitude grid mismatch: Reference has {n_ref} rows, Model has {n_model}. "
             f"Only exact match or 1-row pole difference supported."
         )
 
-    result = result.assign_coords({lat_name: ds_model[lat_name].values})
+    # reorder, never relabel: each reference value keeps its own latitude
+    errors = []
+    for candidate in candidates:
+        try:
+            result = _orient_latitude(candidate, ds_model[lat_name].values, lat_name)
+            break
+        except ValueError as exc:
+            errors.append(str(exc))
+    else:
+        raise ValueError(" / ".join(errors))
 
     if lat_name in result.dims and lon_name in result.dims:
         dims_list = list(result.dims)

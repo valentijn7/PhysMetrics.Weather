@@ -141,6 +141,26 @@ def test_derive_surface_pressure(mock_deterministic_ds, mock_static_ds):
     assert (sp.values > 50000.0).all()
 
 
+def test_derive_surface_pressure_keeps_orography_at_its_latitude(
+    mock_deterministic_ds, mock_static_ds
+):
+    """A static field stored in the other latitude order is reordered, not relabelled."""
+    expected = derive_surface_pressure(mock_deterministic_ds, mock_static_ds)
+    reversed_static = mock_static_ds.isel(latitude=slice(None, None, -1))
+    sp = derive_surface_pressure(mock_deterministic_ds, reversed_static)
+    xr.testing.assert_allclose(sp, expected)
+
+
+@pytest.mark.parametrize("shift", [("latitude", 2.0), ("longitude", 2.0)])
+def test_derive_surface_pressure_rejects_other_coordinates(
+    mock_deterministic_ds, mock_static_ds, shift
+):
+    name, offset = shift
+    static = mock_static_ds.assign_coords({name: mock_static_ds[name] + offset})
+    with pytest.raises(ValueError, match="mismatch"):
+        derive_surface_pressure(mock_deterministic_ds, static)
+
+
 def test_integrate_column(mock_grid_coords):
     """Test 3D column integration helper."""
     lats, lons, levels = mock_grid_coords

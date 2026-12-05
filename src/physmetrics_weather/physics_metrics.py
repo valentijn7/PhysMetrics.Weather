@@ -181,6 +181,45 @@ def _detect_ensemble_dim(ds: Union[xr.Dataset, xr.DataArray]) -> Optional[str]:
 # Grid & Coordinate Utilities
 # ============================================================================
 
+def _orient_latitude(
+    data: Union[xr.Dataset, xr.DataArray],
+    target: np.ndarray,
+    lat_name: str = "latitude",
+    atol: float = 1e-3,
+) -> Union[xr.Dataset, xr.DataArray]:
+    """Put data on the target latitudes, reversing its rows when they run the other way.
+
+    Reversing keeps every value at its own latitude. Other latitudes are rejected, since
+    relabelling them would move values to another latitude (e.g. into the other hemisphere).
+
+    Args:
+        data: Dataset or DataArray with a one-dimensional latitude axis.
+        target: Latitudes, in degrees, that the result must carry, in their order.
+        lat_name: Latitude dimension name.
+        atol: Absolute tolerance in degrees, as in _grids_match (same rtol too).
+
+    Returns:
+        The data on the target latitudes, labelled exactly with the target values.
+
+    Raises:
+        ValueError: If the latitudes are neither the target nor the target reversed.
+    """
+    lat = np.atleast_1d(np.asarray(data[lat_name].values, dtype=np.float64))
+    target = np.atleast_1d(np.asarray(target))
+    if lat.shape == target.shape:
+        if np.allclose(lat, target, atol=atol):
+            return data.assign_coords({lat_name: target})
+        if np.allclose(lat[::-1], target, atol=atol):
+            flipped = data.isel({lat_name: slice(None, None, -1)})
+            return flipped.assign_coords({lat_name: target})
+    raise ValueError(
+        f"Latitude mismatch: {lat.size} rows from {lat[0] if lat.size else None} to "
+        f"{lat[-1] if lat.size else None}, expected {target.size} rows from "
+        f"{target[0] if target.size else None} to {target[-1] if target.size else None} "
+        f"(same or reversed order); regrid explicitly instead."
+    )
+
+
 def get_grid_cell_area(
     ds: Union[xr.Dataset, xr.DataArray],
     lat_name: str = "latitude",
@@ -281,7 +320,9 @@ def derive_surface_pressure(
         xr.DataArray: Derived surface pressure in Pascals (Pa).
 
     Raises:
-        ValueError: If MSL or surface geopotential variables are missing or grid mismatch > 1.
+        ValueError: If MSL or surface geopotential variables are missing, the latitude
+            counts differ by more than one, or equal-size latitudes or longitudes differ
+            (latitudes in reversed order are reordered, not rejected).
     """
     msl_name = DatasetValidator.require_variable(ds, msl_names, "Mean Sea Level Pressure")
     msl = ds[msl_name]
@@ -305,7 +346,8 @@ def derive_surface_pressure(
             msl = msl.sel({lat_name: z_sfc[lat_name].values}, method="nearest")
 
         if z_sfc.sizes[lat_name] == msl.sizes[lat_name]:
-            z_sfc = z_sfc.assign_coords({lat_name: msl[lat_name]})
+            # ERA5 stores may run north to south and forecasts south to north
+            z_sfc = _orient_latitude(z_sfc, msl[lat_name].values, lat_name)
 
     lon_name_cands = [d for d in msl.dims if "lon" in d.lower()]
     lon_name = lon_name_cands[0] if lon_name_cands else "longitude"
@@ -313,6 +355,8 @@ def derive_surface_pressure(
     if lon_name in z_sfc.dims and lon_name in msl.dims:
         if z_sfc.sizes[lon_name] != msl.sizes[lon_name]:
             raise ValueError("Longitude size mismatch between surface geopotential and MSL.")
+        if not np.allclose(z_sfc[lon_name], msl[lon_name], atol=1e-3):
+            raise ValueError("Longitude mismatch between surface geopotential and MSL.")
         z_sfc = z_sfc.assign_coords({lon_name: msl[lon_name]})
 
     t_0 = 288.15
