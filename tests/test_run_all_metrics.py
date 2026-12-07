@@ -732,3 +732,13 @@ def test_reference_balance_is_computed_once_per_lead_time(monkeypatch):
     for metric in ("hydrostatic_rmse", "geostrophic_rmse"):
         reference = {r["ensemble_member"]: r["ref_value"] for r in rows if r["metric_name"] == metric}
         assert sorted(reference) == [0, 1] and len(set(reference.values())) == 1
+
+
+def test_summary_csv_name_follows_the_evaluated_dates():
+    """--dates or --month must not inherit the --year default (2020)."""
+    from physmetrics_weather.run_all_metrics import summary_csv_name
+
+    assert summary_csv_name("otter", ["2023-06-03T00:00:00", "2024-01-01T00:00:00"]) == (
+        "physics_evaluation_otter_2023.csv"
+    )
+    assert summary_csv_name("wg", []) == "physics_evaluation_wg_unknown.csv"

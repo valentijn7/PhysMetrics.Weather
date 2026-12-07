@@ -421,6 +421,24 @@ def _resolve_dates(args: argparse.Namespace) -> List[str]:
     return dates
 
 
+def summary_csv_name(model: str, dates: List[str]) -> str:
+    """Name the summary CSV after the year of the first evaluated date.
+
+    The year comes from the dates actually evaluated, not from --year,
+    whose default (2020) would otherwise label runs given --dates or
+    --month. This is the same rule as the time-series CSV.
+
+    Args:
+        model: Model label used in the output names.
+        dates: Evaluated ISO 8601 date strings, in order.
+
+    Returns:
+        File name ``physics_evaluation_<model>_<year>.csv``.
+    """
+    year = dates[0][:4] if dates else "unknown"
+    return f"physics_evaluation_{model}_{year}.csv"
+
+
 def _parse_lead_times(spec: str) -> List[Tuple[str, np.timedelta64]]:
     """Parse comma-separated lead-time string into list of tuples.
 
@@ -1803,7 +1821,7 @@ def main() -> None:
     if args.output:
         output_path = Path(args.output)
     else:
-        output_path = output_dir / f"physics_evaluation_{args.model}_{args.year}.csv"
+        output_path = output_dir / summary_csv_name(args.model, dates)
 
     lt = _parse_lead_times(args.lead_times) if args.lead_times else None
     spec_list = _parse_spectra_spec(args.spectra) if args.spectra else None
