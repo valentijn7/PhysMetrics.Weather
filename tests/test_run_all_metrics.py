@@ -742,3 +742,89 @@ def test_summary_csv_name_follows_the_evaluated_dates():
         "physics_evaluation_otter_2023.csv"
     )
     assert summary_csv_name("wg", []) == "physics_evaluation_wg_unknown.csv"
+
+
+def test_input_selection_checks_its_settings():
+    """Levels are sorted and must be distinct and positive; the source must be known."""
+    assert runner.InputSelection(levels=[850, 500]).levels == (500, 850)
+    for bad in ([], [500, 500], [0, 500]):
+        with pytest.raises(ValueError, match="pressure levels"):
+            runner.InputSelection(levels=bad)
+    with pytest.raises(ValueError, match="surface_pressure"):
+        runner.InputSelection(surface_pressure="dry_hydro")
+
+
+def test_input_selection_keeps_levels_and_drops_surface_pressure():
+    """Only the requested levels remain; with "msl" no surface pressure remains."""
+    _, ref, _ = _two_lead_datasets()
+    ref["mean_sea_level_pressure"] = ref.surface_pressure
+
+    kept = runner.InputSelection(levels=(850,)).apply(ref, "reference")
+    assert kept.level.values.tolist() == [850]
+    assert "surface_pressure" in kept
+    rebuilt = runner.InputSelection("msl").apply(ref, "reference")
+    assert "surface_pressure" not in rebuilt and rebuilt.sizes["level"] == 2
+    assert runner.InputSelection().apply(None, "forecast") is None
+
+    with pytest.raises(ValueError, match=r"lacks pressure levels \(hPa\): \[700\]"):
+        runner.InputSelection(levels=(700, 850)).apply(ref, "reference")
+    with pytest.raises(ValueError, match="no mean sea-level pressure"):
+        runner.InputSelection("msl").apply(ref.drop_vars("mean_sea_level_pressure"), "forecast")
+
+
+def _series_at_12h(monkeypatch, pred, ref, inputs):
+    """Forecast budget series of member 0 at 12 h."""
+    stores = {"pred": pred, "ref": ref}
+    monkeypatch.setattr(runner, "open_zarr_anonymous", stores.__getitem__)
+    monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
+    _, series, *_ = runner._evaluate_one(
+        "pred", "ref", "2020-01-01", "12h", np.timedelta64(12, "h"), 1, 1, "joint", False,
+        inputs=inputs, metrics=["water_mass_kg", "dry_mass_Eg"],
+    )
+    (row,) = [r for r in series if r["forecast_hour"] == 12 and r["ensemble_member"] == 0]
+    return row
+
+
+def test_levels_change_the_column_like_a_hand_integration(monkeypatch):
+    """q = 0 at 500 hPa and 0.01 at 850 hPa, surface pressure 1000 hPa (member 0, 12 h).
+
+    All levels: 0.005 x 350 hPa + 0.01 x 150 hPa = 3.25 hPa of water per g.
+    Only 850 hPa, held up to 0 Pa: 0.01 x 1000 hPa = 10 hPa per g.
+    """
+    pred, ref, _ = _two_lead_datasets()
+    for ds in (pred, ref):
+        ds["q"] = ds.q.where(ds.level == 850, 0.0)
+    area = runner.get_grid_cell_area(ref.isel(time=0, drop=True)).sum().item()
+    g = 9.80665
+
+    both = _series_at_12h(monkeypatch, pred, ref, None)
+    lower = _series_at_12h(monkeypatch, pred, ref, runner.InputSelection(levels=(850,)))
+
+    np.testing.assert_allclose(both["water_mass_kg"], area * 325.0 / g, rtol=1e-6)
+    np.testing.assert_allclose(lower["water_mass_kg"], area * 1000.0 / g, rtol=1e-6)
+
+
+def test_msl_policy_rebuilds_surface_pressure(monkeypatch):
+    """Surface pressure 1000 hPa, sea-level pressure 1010 hPa over z_sfc = 0, q = 0.01.
+
+    "auto" keeps 1000 hPa; "msl" rebuilds 1010 hPa, so the dry column (ps - water) / g
+    with water = 0.01 ps grows by 1010 / 1000.
+    """
+    pred, ref, _ = _two_lead_datasets()
+    for ds in (pred, ref):
+        ds["mean_sea_level_pressure"] = xr.full_like(ds.surface_pressure, 101000.0)
+
+    auto = _series_at_12h(monkeypatch, pred, ref, None)
+    msl = _series_at_12h(monkeypatch, pred, ref, runner.InputSelection("msl"))
+
+    assert auto["sp_method"] == "direct_sp"
+    assert msl["sp_method"] == "hypsometric_msl_standard_atm"
+    np.testing.assert_allclose(msl["dry_mass_Eg"] / auto["dry_mass_Eg"], 1.01, rtol=1e-6)
+
+
+def test_cli_passes_levels_and_surface_pressure(monkeypatch, tmp_path):
+    """--levels and --surface-pressure reach the configuration; the defaults keep all."""
+    config = _config_of_cli_run(monkeypatch, tmp_path, "--levels", "850", "500",
+                                "--surface-pressure", "msl")
+    assert config.inputs == runner.InputSelection("msl", (500, 850))
+    assert _config_of_cli_run(monkeypatch, tmp_path).inputs == runner.InputSelection()

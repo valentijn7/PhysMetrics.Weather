@@ -27,7 +27,7 @@ import argparse
 import calendar
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -120,6 +120,69 @@ DEFAULT_WORKERS: int = 4
 DEFAULT_PRELOAD_GB: float = 4.0
 
 
+SURFACE_PRESSURE_SOURCES = ("auto", "msl")
+
+
+@dataclass(frozen=True)
+class InputSelection:
+    """Pressure levels and surface-pressure source used by forecast and reference alike.
+
+    Attributes:
+        surface_pressure: "auto" uses a dataset's surface pressure when it has one and
+            otherwise rebuilds it from mean sea-level pressure (standard atmosphere);
+            "msl" always rebuilds it from mean sea-level pressure, so that models with
+            and without surface pressure are evaluated under one policy.
+        levels: Pressure levels (hPa) to keep, or None for every level. Column integrals
+            depend on the levels, so models are only comparable on the same set.
+    """
+
+    surface_pressure: str = "auto"
+    levels: Optional[Tuple[int, ...]] = None
+
+    def __post_init__(self) -> None:
+        if self.surface_pressure not in SURFACE_PRESSURE_SOURCES:
+            raise ValueError(
+                f"surface_pressure must be one of {SURFACE_PRESSURE_SOURCES}, "
+                f"not {self.surface_pressure!r}"
+            )
+        if self.levels is not None:
+            levels = tuple(int(level) for level in self.levels)
+            if not levels or len(set(levels)) != len(levels) or min(levels) <= 0:
+                raise ValueError(f"Expected distinct positive pressure levels, got {self.levels}")
+            object.__setattr__(self, "levels", tuple(sorted(levels)))
+
+    def apply(self, ds: Optional[xr.Dataset], role: str) -> Optional[xr.Dataset]:
+        """Select the levels and drop surface pressure if it must be rebuilt.
+
+        Args:
+            ds: Forecast or reference dataset, or None when it is not evaluated.
+            role: "forecast" or "reference", for the error messages.
+
+        Returns:
+            The selected dataset (lazy), or None.
+
+        Raises:
+            ValueError: If a requested level is absent, or "msl" is requested
+                and the dataset has no mean sea-level pressure.
+        """
+        if ds is None:
+            return None
+        if self.levels is not None:
+            dim = _detect_level_dim(ds)
+            present = {int(level) for level in ds[dim].values}
+            missing = sorted(set(self.levels) - present)
+            if missing:
+                raise ValueError(f"The {role} lacks pressure levels (hPa): {missing}")
+            ds = ds.sel({dim: ds[dim][ds[dim].astype(int).isin(list(self.levels))]})
+        if self.surface_pressure == "msl":
+            if _find_var(ds, MSL_NAMES) is None:
+                raise ValueError(
+                    f"The {role} has no mean sea-level pressure to rebuild surface pressure from"
+                )
+            ds = ds.drop_vars([name for name in SP_NAMES if name in ds.data_vars])
+        return ds
+
+
 @dataclass
 class EvaluationConfig:
     """Configuration container for physics evaluation pipeline execution.
@@ -137,7 +200,7 @@ class EvaluationConfig:
         lead_times: List of (label, timedelta) lead times.
         static_zarr: Optional path to static fields Zarr.
         extended_spectra: Compute extra Q and 850hPa KE spectra.
-        sp_ablation: Surface pressure derivation ablation mode.
+        inputs: Pressure levels and surface-pressure source (InputSelection).
         spectra: List of (variable_type, level_hpa) tuples for spectra evaluation.
         preload_gb: Memory (GB) the run may fill with input data that lead times share.
     """
@@ -153,7 +216,7 @@ class EvaluationConfig:
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None
     static_zarr: Optional[str] = None
     extended_spectra: bool = False
-    sp_ablation: str = "default"
+    inputs: InputSelection = field(default_factory=InputSelection)
     spectra: Optional[List[Tuple[str, float]]] = None
 
     metrics: Optional[List[str]] = None
@@ -582,7 +645,7 @@ def _evaluate_one(
     static_zarr_path: Optional[Union[str, xr.Dataset]] = None,
     model_name: str = "model",
     extended_spectra: bool = False,
-    sp_ablation: str = "default",
+    inputs: Optional[InputSelection] = None,
     spectra: Optional[List[Tuple[str, float]]] = None,
     metrics: Optional[List[str]] = None,
     threads: int = 1,
@@ -603,7 +666,7 @@ def _evaluate_one(
         static_zarr_path: Optional path to static Zarr dataset.
         model_name: Identifier name for evaluated weather model.
         extended_spectra: Enable extra spectral calculations.
-        sp_ablation: Surface pressure derivation ablation strategy.
+        inputs: Pressure levels and surface-pressure source; None keeps everything.
         threads: Dask threads for this evaluation.
         cache: Results that earlier lead times of the same task computed (see _evaluate_block).
 
@@ -628,6 +691,9 @@ def _evaluate_one(
         ds_model_full = ds_model_full.rename({"init_time": "time"})
     if "valid_time" in ds_ref_full.dims:
         ds_ref_full = ds_ref_full.rename({"valid_time": "time"})
+    inputs = inputs or InputSelection()
+    ds_model_full = inputs.apply(ds_model_full, "forecast")
+    ds_ref_full = inputs.apply(ds_ref_full, "reference")
     area = get_grid_cell_area(ds_ref_full.isel(time=0, drop=True))
     ref_grid = area.attrs.get("geometry", "regular_lat_lon")
     model_grid = ref_grid
@@ -1285,7 +1351,7 @@ def _evaluate_block(
     static_zarr_path: Optional[str] = None,
     model_name: str = "model",
     extended_spectra: bool = False,
-    sp_ablation: str = "default",
+    inputs: Optional[InputSelection] = None,
     spectra: Optional[List[Tuple[str, float]]] = None,
     metrics: Optional[List[str]] = None,
     threads: int = 1,
@@ -1352,7 +1418,7 @@ def _evaluate_block(
         try:
             results[i] = _evaluate_one(
                 ds_model, ds_ref, date_str, lead_label, lead_td, first + i, total, mode, verbose,
-                static, model_name, extended_spectra, sp_ablation, spectra, metrics,
+                static, model_name, extended_spectra, inputs, spectra, metrics,
                 threads=threads, cache=cache,
             )
         except (KeyError, ValueError, AttributeError, RuntimeError, OSError) as exc:
@@ -1401,6 +1467,18 @@ class EvaluationPipeline:
                 ds = ds.rename({"init_time": "time"})
             self._opened[store] = ds
         return self._opened[store]
+
+    def _check_inputs(self, stores: Dict[str, str]) -> None:
+        """Fail before any task when a requested level or the sea-level pressure is absent.
+
+        A task that fails only loses its own rows, so this is checked once, up front.
+        """
+        inputs = self.config.inputs
+        if inputs == InputSelection():
+            return
+        if self.config.mode in ("joint", "prediction", "model") and stores:
+            inputs.apply(self._prediction(next(iter(stores.values()))), "forecast")
+        inputs.apply(_open(self.config.ref_zarr), "reference")
 
     def _date_stores(self) -> Dict[str, str]:
         """Find the prediction store that holds each date.
@@ -1489,6 +1567,7 @@ class EvaluationPipeline:
         lead_times = self.config.lead_times
         n_combos = len(self.config.dates) * len(lead_times)
         stores = self._date_stores()
+        self._check_inputs(stores)
         work_items = self._work_items(stores)
         self._opened.clear()  # each task opens its own store again
         tasks = max(min(self.config.workers, len(work_items)), 1)
@@ -1538,7 +1617,7 @@ class EvaluationPipeline:
                     self.config.static_zarr,
                     self.config.model_name,
                     self.config.extended_spectra,
-                    self.config.sp_ablation,
+                    self.config.inputs,
                     self.config.spectra,
                     self.config.metrics,
                     threads,
@@ -1686,7 +1765,7 @@ def run_evaluation(
     lead_times: Optional[List[Tuple[str, np.timedelta64]]] = None,
     static_zarr: Optional[str] = None,
     extended_spectra: bool = False,
-    sp_ablation: str = "default",
+    inputs: Optional[InputSelection] = None,
     spectra: Optional[List[Tuple[str, float]]] = None,
     metrics: Optional[List[str]] = None,
     preload_gb: float = DEFAULT_PRELOAD_GB,
@@ -1706,7 +1785,7 @@ def run_evaluation(
         lead_times: Optional list of (label, timedelta) lead times.
         static_zarr: Optional path to static fields Zarr.
         extended_spectra: Compute extra Q and 850hPa KE spectra.
-        sp_ablation: Surface pressure derivation ablation mode.
+        inputs: Pressure levels and surface-pressure source; None keeps everything.
         spectra: List of (variable, level) tuples for spectral analysis.
         preload_gb: Memory (GB) the run may fill with input data that lead times share.
 
@@ -1725,7 +1804,7 @@ def run_evaluation(
         lead_times=lead_times,
         static_zarr=static_zarr,
         extended_spectra=extended_spectra,
-        sp_ablation=sp_ablation,
+        inputs=inputs or InputSelection(),
         spectra=spectra,
         metrics=metrics,
         preload_gb=preload_gb,
@@ -1796,11 +1875,13 @@ def main() -> None:
         "--extended-spectra", action="store_true", help="Compute additional spectra."
     )
     parser.add_argument(
-        "--sp-ablation",
-        type=str,
-        choices=["default", "hypsometric", "ref_sp", "dry_hydro"],
-        default="default",
-        help="SP derivation ablation mode.",
+        "--surface-pressure", choices=SURFACE_PRESSURE_SOURCES, default="auto",
+        help="auto: a dataset's own surface pressure, else rebuilt from mean sea-level "
+             "pressure; msl: always rebuilt from mean sea-level pressure (default: auto).",
+    )
+    parser.add_argument(
+        "--levels", type=int, nargs="+", default=None,
+        help="Pressure levels (hPa) to evaluate in forecast and reference (default: all).",
     )
     parser.add_argument(
         "--spectra", type=str, default=None,
@@ -1838,7 +1919,7 @@ def main() -> None:
         lead_times=lt,
         static_zarr=args.static_zarr,
         extended_spectra=args.extended_spectra,
-        sp_ablation=args.sp_ablation,
+        inputs=InputSelection(args.surface_pressure, args.levels),
         spectra=spec_list,
         metrics=args.metrics,
         preload_gb=args.preload_gb,
