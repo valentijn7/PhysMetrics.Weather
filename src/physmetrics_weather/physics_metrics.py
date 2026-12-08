@@ -708,6 +708,23 @@ def _scalar_spectrum_spharm(
     return wavenumber, power
 
 
+def _native_rings(field: xr.DataArray) -> Optional[GaussianRings]:
+    """Return the Gaussian rings of a field on a point grid, else None."""
+    lat = field["latitude"] if "latitude" in field.coords else None
+    lon = field["longitude"] if "longitude" in field.coords else None
+    if lat is None or lon is None or lat.dims != lon.dims or lat.ndim != 1:
+        return None
+    return GaussianRings.from_coords(lat.values, lon.values)
+
+
+def _point_values(field: xr.DataArray) -> np.ndarray:
+    """Return the values of one field along its point dimension."""
+    values = np.asarray(field.squeeze().values, dtype=np.float64)
+    if values.ndim != 1:
+        raise ValueError(f"Expected one field per point, got {values.shape}")
+    return values
+
+
 def compute_ke_spectrum(
     ds: xr.Dataset,
     level: float = DEFAULT_SPECTRUM_LEVEL,
@@ -760,6 +777,13 @@ def compute_ke_spectrum(
         u = u.isel({level_dim: idx})
         v = v.isel({level_dim: idx})
 
+    grid = _native_rings(u)
+    if grid is not None:
+        # as on regular grids: half the power of u and v taken as scalars
+        k, power_u = grid.spectrum(_point_values(u))
+        _, power_v = grid.spectrum(_point_values(v))
+        return k, 0.5 * (power_u + power_v)
+
     lat_dims = [d for d in u.dims if "lat" in d.lower()]
     lon_dims = [d for d in u.dims if "lon" in d.lower()]
     if lat_dims and lon_dims:
@@ -810,8 +834,14 @@ def compute_q_spectrum(
         idx = int(np.abs(lvls - level).argmin())
         q = q.isel({level_dim: idx})
 
+    grid = _native_rings(q)
+    if grid is not None:
+        return grid.spectrum(_point_values(q))
+
     lat_dims = [d for d in q.dims if "lat" in d.lower()]
     lon_dims = [d for d in q.dims if "lon" in d.lower()]
+    if lat_dims and lon_dims:
+        q = q.transpose(..., lat_dims[0], lon_dims[0])
     return _scalar_spectrum_spharm(q.values)
 
 
@@ -870,6 +900,10 @@ def compute_scalar_spectrum(
         lvls = ds[level_dim].values
         idx = int(np.abs(lvls - level).argmin())
         da = da.isel({level_dim: idx})
+
+    grid = _native_rings(da)
+    if grid is not None:
+        return grid.spectrum(_point_values(da))
 
     lat_dims = [d for d in da.dims if "lat" in d.lower()]
     lon_dims = [d for d in da.dims if "lon" in d.lower()]

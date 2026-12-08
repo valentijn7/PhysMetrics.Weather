@@ -18,6 +18,7 @@ dependencies = [
     "pandas",
     "xarray",
     "dask",
+    "ducc0>=0.38",
     "matplotlib",
     "seaborn",
     "scipy",

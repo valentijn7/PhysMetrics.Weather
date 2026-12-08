@@ -40,6 +40,7 @@ from tqdm import tqdm
 
 # Import physics metrics companion library
 from physmetrics_weather.physics_metrics import (
+    GRAVITY,
     MSL_NAMES,
     PHI_NAMES,
     Q_NAMES,
@@ -712,12 +713,6 @@ def _evaluate_one(
             raise ValueError("Forecast/reference point indexes differ")
     _log(f"Grid: forecast={model_grid}, reference={ref_grid}")
     selected = set(METRICS if metrics is None else metrics)
-    if native and selected & SPECTRAL:
-        omitted = ", ".join(sorted(selected & SPECTRAL))
-        warnings.warn(f"Omitted {omitted}: Gaussian spectral transform unavailable.")
-        selected -= SPECTRAL
-        if not selected:
-            raise ValueError("All requested metrics require a Gaussian spectral transform")
     needed = selected | {source for rate, source in DRIFT.items() if rate in selected}
     budgets = needed.intersection(SERIES[:3])
     needs_static = "total_energy_J" in needed or (
@@ -1098,7 +1093,7 @@ def _evaluate_one(
                         t_bot = ds[t_var].isel({ld: idx_bot})
                         phi_top = ds[phi_var].isel({ld: idx_top})
                         phi_bot = ds[phi_var].isel({ld: idx_bot})
-                        return -9.80665 * (t_top - t_bot) / (phi_top - phi_bot) * 1000.0
+                        return -GRAVITY * (t_top - t_bot) / (phi_top - phi_bot) * 1000.0
 
                     if "lapse_rate_distribution" in selected and t_name_p and phi_name_p and t_name_r and phi_name_r:
                         gamma_pred = _get_gamma(ds_model_m, t_name_p, phi_name_p, ld_p)

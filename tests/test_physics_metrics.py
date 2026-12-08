@@ -1,6 +1,7 @@
 """Unit tests for physics_metrics.py using pytest and mock xarray datasets."""
 
 import numpy as np
+import pyshtools as pysh
 import pytest
 import xarray as xr
 
@@ -411,3 +412,95 @@ def test_gaussian_derivatives_are_periodic_and_use_matching_longitudes():
         north, east = grid.derivatives(lat + np.sin(lam))
         errors.append(np.max(abs(north - 1)) + np.max(abs(east - np.cos(lam))))
     assert errors[1] < .4 * errors[0]
+
+
+def _band_limited(lmax, seed):
+    """Random real 4-pi normalised coefficients up to degree lmax."""
+    rng = np.random.default_rng(seed)
+    coeffs = rng.normal(size=(2, lmax + 1, lmax + 1))
+    coeffs[:, np.triu_indices(lmax + 1, 1)[0], np.triu_indices(lmax + 1, 1)[1]] = 0
+    coeffs[1, :, 0] = 0
+    return pysh.SHCoeffs.from_array(coeffs)
+
+
+def _reduced_rings(nrings):
+    """A reduced Gaussian grid, shuffled, as latitude and longitude per point."""
+    nodes, _ = np.polynomial.legendre.leggauss(nrings)
+    half = [20 + 4 * i for i in range((nrings + 1) // 2)]
+    counts = np.array(half + half[::-1][nrings % 2:])
+    lat = np.repeat(np.degrees(np.arcsin(nodes)), counts)
+    lon = np.concatenate([np.arange(n) * 360 / n for n in counts])
+    order = np.random.default_rng(0).permutation(lat.size)
+    return lat[order], lon[order]
+
+
+def test_native_spectra_equal_the_regular_grid_and_analytic_ones():
+    """A band-limited field has the same spectrum on a reduced Gaussian
+    grid as on a regular one: the sums of its squared coefficients."""
+    lmax = 15
+    clm_u, clm_v = _band_limited(lmax, 1), _band_limited(lmax, 2)
+    expected_u = clm_u.spectrum(unit="per_l")
+    expected_ke = 0.5 * (expected_u + clm_v.spectrum(unit="per_l"))
+
+    grid = clm_u.expand(grid="DH2", extend=False)
+    regular = xr.Dataset(
+        {
+            "temperature": (("latitude", "longitude"), grid.data),
+            "u_component_of_wind": (
+                ("latitude", "longitude"),
+                clm_u.expand(grid="DH2", extend=False).data,
+            ),
+            "v_component_of_wind": (
+                ("latitude", "longitude"),
+                clm_v.expand(grid="DH2", extend=False).data,
+            ),
+        },
+        coords={"latitude": grid.lats(), "longitude": grid.lons()},
+    )
+    lat, lon = _reduced_rings(lmax + 1)
+    points = xr.Dataset(
+        {
+            "temperature": ("point", clm_u.expand(lat=lat, lon=lon)),
+            "u_component_of_wind": ("point", clm_u.expand(lat=lat, lon=lon)),
+            "v_component_of_wind": ("point", clm_v.expand(lat=lat, lon=lon)),
+        },
+        coords={"latitude": ("point", lat), "longitude": ("point", lon)},
+    )
+
+    for ds in (regular, points):
+        ds = ds.expand_dims(level=[500.0])
+        k, power = compute_scalar_spectrum(ds, var_name="temperature")
+        np.testing.assert_array_equal(k, np.arange(lmax + 1))
+        np.testing.assert_allclose(power, expected_u, rtol=1e-6, atol=1e-10)
+        _, energy = compute_ke_spectrum(ds)
+        np.testing.assert_allclose(energy, expected_ke, rtol=1e-6, atol=1e-10)
+
+
+def test_native_spectrum_refuses_non_finite_values():
+    from physmetrics_weather._gaussian import GaussianRings
+
+    lat, lon = _reduced_rings(8)
+    values = np.ones(lat.size)
+    values[3] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        GaussianRings.from_coords(lat, lon).spectrum(values)
+
+
+def test_native_spectrum_keeps_small_scales_under_a_large_mean():
+    """Geopotential-like fields: a mean far above the anomalies must not
+    swamp the high degrees (the solver tolerance is relative)."""
+    lmax = 47
+    clm = _band_limited(lmax, 3)
+    coeffs = clm.to_array()
+    coeffs /= (1.0 + np.arange(lmax + 1))[None, :, None] ** 1.5
+    coeffs[0, 0, 0] = 5.5e4
+    clm = pysh.SHCoeffs.from_array(coeffs)
+    lat, lon = _reduced_rings(lmax + 1)
+    points = xr.Dataset(
+        {"z": ("point", clm.expand(lat=lat, lon=lon))},
+        coords={"latitude": ("point", lat), "longitude": ("point", lon)},
+    ).expand_dims(level=[500.0])
+
+    _, power = compute_scalar_spectrum(points, var_name="z")
+
+    np.testing.assert_allclose(power, clm.spectrum(unit="per_l"), rtol=1e-5)

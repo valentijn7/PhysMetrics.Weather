@@ -310,14 +310,11 @@ def test_selected_metric_matches_full_run(monkeypatch, gaussian):
     if not gaussian:
         monkeypatch.setattr(runner, "_align_ref_to_model", lambda *args: None)
     args = ("pred", "ref", str(init), "12h", leads[0], 1, 1, "joint", False)
+    full, series, *_ = runner._evaluate_one(*args)
     if gaussian:
-        with pytest.warns(UserWarning, match="Omitted .*spectrum"):
-            full, series, *_ = runner._evaluate_one(*args)
-        with pytest.warns(UserWarning, match="Omitted .*spectrum"):
-            with pytest.raises(ValueError, match="Gaussian spectral transform"):
-                runner._evaluate_one(*args, metrics=["spectrum"])
-    else:
-        full, series, *_ = runner._evaluate_one(*args)
+        # spectra run natively on the rings
+        _, _, spectrum, _ = runner._evaluate_one(*args, metrics=["spectrum"])
+        assert spectrum and {r["wavenumber"] for r in spectrum} == set(range(6))
     name = "hydrostatic_rmse"
     stores["ref"] = ref.drop_vars("geopotential_at_surface")
     selected, _, *_ = runner._evaluate_one(*args, metrics=[name])
