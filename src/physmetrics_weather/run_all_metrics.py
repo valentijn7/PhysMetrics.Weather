@@ -1398,6 +1398,10 @@ def _evaluate_block(
         ds_ref = ds_ref.rename({"valid_time": "time"})
     # static fields come from the first time of the full reference store
     static = static_zarr_path or ds_ref
+    # select before preloading, so dropped levels and fields use no memory
+    inputs = inputs or InputSelection()
+    ds_model = inputs.apply(ds_model, "forecast")
+    ds_ref = inputs.apply(ds_ref, "reference")
     try:
         ds_model, ds_ref = _select_inputs(ds_model, ds_ref, date_str, lead_times, metrics,
                                           preload_gb, cache)
@@ -1471,13 +1475,15 @@ class EvaluationPipeline:
     def _check_inputs(self, stores: Dict[str, str]) -> None:
         """Fail before any task when a requested level or the sea-level pressure is absent.
 
-        A task that fails only loses its own rows, so this is checked once, up front.
+        A task that fails only loses its own rows, so every prediction store and the
+        reference are checked once, up front.
         """
         inputs = self.config.inputs
         if inputs == InputSelection():
             return
-        if self.config.mode in ("joint", "prediction", "model") and stores:
-            inputs.apply(self._prediction(next(iter(stores.values()))), "forecast")
+        if self.config.mode in ("joint", "prediction", "model"):
+            for store in dict.fromkeys(stores.values()):
+                inputs.apply(self._prediction(store), "forecast")
         inputs.apply(_open(self.config.ref_zarr), "reference")
 
     def _date_stores(self) -> Dict[str, str]:
